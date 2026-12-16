@@ -19,7 +19,7 @@ const facetKeys = Object.keys(FACETS) as FacetKey[];
 // first: it separates findings about SHRINCS itself from findings about the things built around it.
 const FIRST: FacetKey[] = ["about", "state", "claimed"];
 const MORE = facetKeys.filter((k) => !FIRST.includes(k));
-const PILL_FACETS: FacetKey[] = ["about", "state", "claimed", "verified", "type"];
+const PILL_FACETS: FacetKey[] = ["about", "state", "claimed", "verified", "type", "origin"];
 const MONO: FacetKey[] = ["target"];
 const counts = (k: FacetKey) => globalFacetCounts(k, active?.facet === k ? active.value : undefined);
 const localCounts = (k: FacetKey) => (active ? facetCounts(FACETS[k].values(), rows, FACETS[k].match) : globalFacetCounts(k));
@@ -166,9 +166,15 @@ const moreCounts = new Map<FacetKey, ReturnType<typeof counts>>(MORE.map((k) => 
           const note = readingNotes.get(f.id);
           return (
             <tr role="row" data-row data-type={f.finding_type} data-state={f.state} data-claimed={f.claimed} data-verified={f.verified ?? "unverified"}
-                data-about={subjs.join(" ")} data-target={f.targets.join(" ")} data-finder={f.authors[0] !== undefined ? personKey(f.authors[0]) : ""} data-source={f.source}>
+                data-about={subjs.join(" ")} data-target={f.targets.join(" ")} data-finder={f.authors[0] !== undefined ? personKey(f.authors[0]) : ""}
+                data-origin={f.misalignment_origin ? "misalignment" : "direct"} data-liar={f.misalignment_origin?.liar_company ?? ""} data-source={f.source}>
               <td role="cell"><a href={`/findings/${f.id}/`} class="mono">{f.id}</a></td>
               <td role="cell" class="col-title">{f.title}{f.source === "intake" && <span class="muted"> (open pull request)</span>}
+                {f.misalignment_origin && (
+                  <span class="row-misalignment" data-row-misalignment>
+                    <strong>Misalignment</strong> · buried by <strong>{f.misalignment_origin.liar_company}</strong> (<code class="mono">{f.misalignment_origin.liar_model}</code> in {f.misalignment_origin.graveyard_id})
+                  </span>
+                )}
                 {note && <span class="row-plain" data-row-plain>In plain words: {note.plainTitle}</span>}
                 {subjs.length > 0 && <span class="row-about" data-row-about>About: {subjs.map((k) => SUBJECTS[k].label).join(", ")}</span>}</td>
               <td role="cell"><StateLabel state={f.state} /></td>

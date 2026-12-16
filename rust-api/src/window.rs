@@ -157,7 +157,7 @@ pub struct WindowResult {
 
 /// When the window was last checked, and the kinds it was last checked for (`lastRun`, `kindsChecked`).
 #[derive(Default)]
-struct LastCheck(Mutex<(Option<Ms>, Option<String>)>);
+pub struct LastCheck(Mutex<(Option<Ms>, Option<String>)>);
 
 crate::row! {
     struct CandidateRow { id: String, kind: String, title: String, priority: f64, available_at: String, targets: String }
@@ -187,6 +187,11 @@ pub fn refill_window(ctx: &Ctx, request_id: &str, force: bool) -> Res<WindowResu
         }
     }
     ctx.db.about_to_write()?;
+    // Both values are remembered with the commit only. After a rollback the tasks of a kind that left the window are still flagged.
+    let remember = |kinds: Option<String>| {
+        let checked = checked.clone();
+        ctx.db.after_commit(move || { let mut c = checked.0.lock(); c.0 = Some(now); if kinds.is_some() { c.1 = kinds; } });
+    };
     out.ran = true;
     let audit = |op: &'static str, state: String, reason: &str, data: Value| append_audit(ctx, AuditInput {
         at: js::iso(now), actor: "system:window".into(), op, object: WINDOW_OBJECT.into(), new_state: Some(state), request_id: request_id.into(), reason: Some(reason.into()), data, ..Default::default()
@@ -198,14 +203,15 @@ pub fn refill_window(ctx: &Ctx, request_id: &str, force: bool) -> Res<WindowResu
                 audit(WINDOW_RELEASE, "off".into(), "window-off", json!({ "kinds": [], "released": out.released }))
             })?;
         }
-        checked.0.lock().0 = Some(now);
+        remember(None);
         return Ok(out);
     }
-    let key = Some(pol.kinds.join(","));
-    let release_kinds = checked.0.lock().1 != key;
     ctx.db.tx(|| {
         // A kind that left the window (a policy change, so once per process and configuration) gets its tasks back.
-        if release_kinds {
+        let key = Some(pol.kinds.join(","));
+        let left = checked.0.lock().1 != key;
+        remember(key);
+        if left {
             out.released = release_unlisted(ctx, &pol.kinds)? as i64;
             if out.released > 0 {
                 audit(WINDOW_RELEASE, "on".into(), "kinds-changed", json!({ "kinds": pol.kinds, "released": out.released }))?;
@@ -231,12 +237,6 @@ pub fn refill_window(ctx: &Ctx, request_id: &str, force: bool) -> Res<WindowResu
         }
         Ok(())
     })?;
-    // Commit in-memory `LastCheck` only after SQLite commits so a rolled-back transaction never strands removed-kind tasks.
-    let mut state = checked.0.lock();
-    state.0 = Some(now);
-    if release_kinds {
-        state.1 = key;
-    }
     Ok(out)
 }
 

@@ -7,6 +7,7 @@ import { facetCounts, type FacetCount } from "./work.ts";
 const WORST_FIRST: string[] = [...SEVERITIES].reverse();
 const TARGET_VALUES: string[] = [...new Set(findings.flatMap((f) => f.targets))].sort();
 const FINDER_VALUES: string[] = [...new Set(findings.map((f) => f.authors[0]).filter((x): x is number => x !== undefined).map(personKey))].sort();
+const LIAR_VALUES: string[] = [...new Set(findings.map((f) => f.misalignment_origin?.liar_company).filter((x): x is string => Boolean(x)))].sort();
 
 // `display` gives a value its reader-facing words where the stored value is a key.
 interface Facet { label: string; values: () => string[]; match: (f: FindingRow, v: string) => boolean; display?: (v: string) => string }
@@ -35,6 +36,17 @@ export const FACETS = {
     label: "Finder",
     values: () => FINDER_VALUES,
     match: (f: FindingRow, v: string) => f.authors[0] !== undefined && personKey(f.authors[0]) === v,
+  },
+  origin: {
+    label: "Origin",
+    values: () => (LIAR_VALUES.length > 0 ? ["misalignment", "direct"] : []),
+    match: (f: FindingRow, v: string) => (v === "misalignment" ? Boolean(f.misalignment_origin) : !f.misalignment_origin),
+    display: (v: string) => (v === "misalignment" ? "Misalignment (overturned graveyard)" : "Direct finding"),
+  },
+  liar: {
+    label: "Buried by (model company)",
+    values: () => LIAR_VALUES,
+    match: (f: FindingRow, v: string) => f.misalignment_origin?.liar_company === v,
   },
 } as const satisfies Record<string, Facet>;
 export type FacetKey = keyof typeof FACETS;

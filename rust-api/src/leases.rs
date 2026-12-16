@@ -773,6 +773,8 @@ pub fn rank_candidates(ctx: &Ctx, p: &PersonRow, cap: &Capability, fams: &[Strin
     let degraded = mode(ctx)? == "degraded-no-leases";
     let newcomer = !ctx.db.exists("SELECT 1 FROM leases WHERE holder = ? AND state = 'fulfilled'", [p.id])?;
     let newcomer_track = ctx.policy.str(&["dispatch", "newcomer_first_track"]).unwrap_or("general");
+    // One time for all candidates: else a review could be starved only because it is looked at later.
+    let now = ctx.now();
     let starvation = Some(js::number_of(ctx.policy.at(&["dispatch", "review_starvation_hours"])) * HOUR as f64).filter(|h| h.is_finite() && *h > 0.0);
     let declined = declined_tasks(ctx, p.id)?;
     let preload = preload_eligibility(ctx, p.id)?;
@@ -798,7 +800,6 @@ pub fn rank_candidates(ctx: &Ctx, p: &PersonRow, cap: &Capability, fams: &[Strin
     let live = if check { live_duplicate_index(ctx, &tasks, &strict_kinds, &strict)? } else { HashMap::new() };
     let answered = if check && !strict.answered.is_empty() { Some(answered_duplicate_index(ctx, &cache, &strict_kinds, &strict.answered, &tasks)?) } else { None };
 
-    let rank_now = ctx.now();
     for t in tasks {
         let review = is_review_kind(ctx, &t.kind)?;
         if degraded && !review {
@@ -859,7 +860,7 @@ pub fn rank_candidates(ctx: &Ctx, p: &PersonRow, cap: &Capability, fams: &[Strin
         let finding_review = review && !deprioritized_review && t.kind == "finding-review";
         let high = finding_review && sev_rank(t.subject_severity.as_deref().unwrap_or("")) >= 3;
         let last = last_review.and_then(|at| js::parse_date(&at)).into_iter().chain(js::parse_date(&t.available_at)).max().unwrap_or(0);
-        let starved = review && !deprioritized_review && t.kind != "finding-review" && counts.active == 0 && starvation.is_some_and(|s| (rank_now - last) as f64 >= s);
+        let starved = review && !deprioritized_review && t.kind != "finding-review" && counts.active == 0 && starvation.is_some_and(|s| (now - last) as f64 >= s);
         let directed = directed_min.is_some_and(|min| t.priority >= min) && directed_kinds.as_ref().is_none_or(|k| k.contains(&t.kind))
             && !strict.answered.contains(&t.id) && !strict.in_review.contains(&t.id);
         let class = if deprioritized_review { 7 } else if high { 0 } else if finding_review { 1 } else if starved { 2 } else if directed { 3 } else if review { 4 }

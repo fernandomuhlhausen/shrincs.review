@@ -659,7 +659,7 @@ pub fn build_job(ctx: &Ctx, j: &JobRow, budget_micros: f64, now: Ms) -> Res<Valu
     let record = record.ok_or_else(|| Error::Internal(format!("object {} not in content", j.object)))?;
     let author = first_author(record);
     let text = record_text(record, 120_000);
-    let severity_policy = match std::fs::read(std::path::Path::new(&*ctx.repo_root).join("policy/severity.yaml")) {
+    let severity_policy = match crate::checker::loader::read_content(std::path::Path::new(&*ctx.repo_root), "policy/severity.yaml") {
         Ok(b) => js::slice(&js::from_utf8(&b), 0, 20_000).into_owned(),
         Err(_) => "(policy/severity.yaml unavailable)".into(),
     };

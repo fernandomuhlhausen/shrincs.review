@@ -1,7 +1,7 @@
 //! Sign-in, refresh, recheck and sign-out. Mirrors api/src/http-session-writes.ts.
 use crate::{
     app::{self, Lane, Route, mutation, plain}, auth::{self, Auth}, context::Ctx, github, http_boundary::{PUBLIC_BODY_LIMIT, Reply, TaskRequest, attempt, parse_json_object, read_body},
-    js, mutation_boundary::Access, util::{Category, HOUR, MIN, Object, Res, fail, invalid, iso, sha256},
+    js, mutation_boundary::Access, util::{Category, HOUR, MIN, Object, Res, fail, invalid, iso, safe_equal, sha256},
 };
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -22,8 +22,27 @@ fn input(c: &TaskRequest) -> Res<Object> {
     parse_json_object(&read_body(c, PUBLIC_BODY_LIMIT)?)
 }
 
-fn start(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+pub fn is_limited(path: &str) -> bool {
+    matches!(path, "/api/v1/auth/device/start" | "/api/v1/auth/device/poll" | "/api/v1/auth/refresh" | "/auth/github/login" | "/auth/github/callback")
+}
+
+/// What each of these routes does first: its input, then its limits. The server does it before the request waits for the writer.
+pub fn limits(ctx: &Ctx, c: &TaskRequest, path: &str) -> Res {
+    match path {
+        "/api/v1/auth/device/start" => limit_start(ctx, c),
+        "/api/v1/auth/device/poll" => poll_token(ctx, c).map(drop),
+        "/api/v1/auth/refresh" => refresh_token(ctx, c).map(drop),
+        "/auth/github/login" => app::unauth_call(ctx, c, "oauth_start"),
+        "/auth/github/callback" => app::unauth_call(ctx, c, "oauth_callback"),
+        _ => Ok(()),
+    }
+}
+
+fn limit_start(ctx: &Ctx, c: &TaskRequest) -> Res {
     input(c)?;
+    if c.charged {
+        return Ok(());
+    }
     let address = app::addr_key(ctx, c);
     let global = ctx.policy.rate("signin_start_global_per_hour", 300.0);
     let local = ctx.policy.rate("signin_start_per_hour_per_address", 30.0);
@@ -37,15 +56,25 @@ fn start(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
         l.take(&format!("signin:{address}"), local, local / hour, now, "sign-in-start-per-address")?;
         l.take("signin:global", global, global / hour, now, "sign-in-start-global")?;
     }
+    Ok(())
+}
+fn start(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    limit_start(ctx, c)?;
     Ok(Reply::json_reply(&auth::device_start(ctx, &c.request_id)?))
 }
 
-fn poll(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+fn poll_token(ctx: &Ctx, c: &TaskRequest) -> Res<String> {
     let body = input(c)?;
     let Some(token) = body.get("poll_token").and_then(Value::as_str) else { return invalid("poll_token") };
+    if !c.charged {
+        ctx.app.limiter.lock().take(&format!("poll:{}", app::addr_key(ctx, c)), 120.0, 120.0 / 60_000.0, ctx.now(), "device-poll-per-address")?;
+    }
+    Ok(token.to_owned())
+}
+fn poll(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    let token = poll_token(ctx, c)?;
     let address = app::addr_key(ctx, c);
-    ctx.app.limiter.lock().take(&format!("poll:{address}"), 120.0, 120.0 / 60_000.0, ctx.now(), "device-poll-per-address")?;
-    let out = auth::device_poll(ctx, token, &c.request_id)?;
+    let out = auth::device_poll(ctx, &token, &c.request_id)?;
     if out.get("status").and_then(Value::as_str) == Some("ok") {
         let person = out["person"]["id"].as_i64();
         ctx.db.run("INSERT INTO signin_addresses (addr_hash, person, at) VALUES (?, ?, ?)", params![address, person, ctx.now_iso()])?;
@@ -53,11 +82,16 @@ fn poll(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     Ok(Reply::json_reply(&out.into()))
 }
 
-fn refresh(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+fn refresh_token(ctx: &Ctx, c: &TaskRequest) -> Res<String> {
     let body = input(c)?;
     let Some(token) = body.get("refresh_token").and_then(Value::as_str) else { return invalid("refresh_token") };
-    ctx.app.limiter.lock().take(&format!("refresh:{}", app::addr_key(ctx, c)), 60.0, 60.0 / 60_000.0, ctx.now(), "refresh-per-address")?;
-    Ok(Reply::json_reply(&auth::refresh_session(ctx, token, &c.request_id)?.into()))
+    if !c.charged {
+        ctx.app.limiter.lock().take(&format!("refresh:{}", app::addr_key(ctx, c)), 60.0, 60.0 / 60_000.0, ctx.now(), "refresh-per-address")?;
+    }
+    Ok(token.to_owned())
+}
+fn refresh(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    Ok(Reply::json_reply(&auth::refresh_session(ctx, &refresh_token(ctx, c)?, &c.request_id)?.into()))
 }
 
 fn recheck(ctx: &Ctx, a: &Auth, _: &Object, c: &TaskRequest) -> Res<Value> {
@@ -107,7 +141,7 @@ fn callback(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     let state = c.query("state").unwrap_or("");
     let key = format!("oauth-state:{}", sha256(state));
     let stored = ctx.db.get_meta(&key)?.map(|v| parse_stored_oauth_state(&v));
-    let known = !state.is_empty() && auth::cookie(c.header("cookie").as_deref(), "__Host-shrincs_oauth").is_some_and(|cookie| crate::util::safe_equal(&cookie, state));
+    let known = !state.is_empty() && auth::cookie(c.header("cookie").as_deref(), "__Host-shrincs_oauth").is_some_and(|known| safe_equal(&known, state));
     // An unreadable date is NaN in TypeScript: never too old.
     let Some((_, return_to)) = stored.filter(|(at, _)| known && js::parse_date(at).is_none_or(|at| ctx.now() - at <= 10 * MIN)) else {
         return fail(Category::Unauthenticated, "oauth-state-invalid");

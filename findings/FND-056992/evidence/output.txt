@@ -1,0 +1,10 @@
+vectors: 8
+row 0: control_len=33 first=0xc3 leaf_version=0xc2 error=None
+row 1: control_len=33 first=0xc3 leaf_version=0xc2 error=None
+row 2: control_len=33 first=0xc5 leaf_version=0xc4 error=None
+row 3: control_len=33 first=0xc5 leaf_version=0xc4 error=None
+row 4: control_len=33 first=0xc3 leaf_version=0xc2 error='Invalid P-521 Schnorr signature'
+row 5: control_len=33 first=0xc3 leaf_version=0xc2 error='Invalid SHRINCS signature'
+row 6: control_len=33 first=0xc5 leaf_version=0xc4 error='Invalid P-521 Schnorr signature'
+row 7: control_len=33 first=0xc5 leaf_version=0xc4 error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+depth-zero (1-byte control block) rows: 0

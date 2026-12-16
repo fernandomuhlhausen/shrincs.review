@@ -19,6 +19,8 @@ paths:
   "tools/mypy_plugin.py": "bbc0751dadd704691991dee5763ea4df6b4a056d"
   "README.md": "2e33c88a6f68efc1bcf0d632a64bf8a9e10f936d"
 license: "CC0-1.0 OR MIT"
+license_paths:
+  - "SHRINCS.md"
 family: "A"
 bip_window: "4a01ad55578d83931ffa4b29f6a8931691725a12"
 adapter: null

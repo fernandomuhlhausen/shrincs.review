@@ -1,0 +1,17 @@
+=== FND-055844: Unconditional TapscriptStackItemLimit Copy & Disassembly ===
+Standard 400,000-WU single-input 0xc0 leaf script sizes (33B control block):
+  0 stack items      : max_script=399582 bytes (tx_weight=400000 WU)
+  1 x 64B Schnorr sig: max_script=399517 bytes (tx_weight=400000 WU)
+  1 x 5779B item     : max_script=393800 bytes (tx_weight=400000 WU)
+
+Case comparison (52785a92/3ea0f7a9 unconditional vs ff5ae3e84a lazy):
+  1. 0xc0 empty stack, max-weight OP_NOP script        std=True  | uncond: copy=399582B ops=399582 | lazy: copy=     0B ops=     0
+  2. 0xc0 64B Schnorr sig (<=80B), max-weight OP_NOP   std=True  | uncond: copy=399517B ops=399517 | lazy: copy=     0B ops=     0
+  3. 0xc0 5779B item (>5778B), max-weight OP_NOP       std=False | uncond: copy=393800B ops=393800 | lazy: copy=     0B ops=     0
+  4. 0xc0 548B SHRINCS sig + OP_CHECKSHRINCS           std=True  | uncond: copy=     1B ops=     1 | lazy: copy=     1B ops=     1
+  5. 0xc0 5778B stateless sig + OP_CHECKSHRINCSADD     std=True  | uncond: copy=     1B ops=     1 | lazy: copy=     1B ops=     1
+  6. 0xc0 81B item + push data 0x01 0xd2 (not opcode)  std=False | uncond: copy=     2B ops=     1 | lazy: copy=     2B ops=     1
+  7. 0xc0 548B item + truncated push before 0xd2       std=False | uncond: copy=     3B ops=     1 | lazy: copy=     3B ops=     1
+  8. 0xc0 548B item + 0xd2 before truncated push       std=True  | uncond: copy=     3B ops=     1 | lazy: copy=     3B ops=     1
+
+ALL CHECKS PASSED.

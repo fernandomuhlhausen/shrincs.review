@@ -134,3 +134,28 @@ it("keys the public cache on pagination parameters and keeps ignored parameters 
   expect(reordered.headers.get("cache-control")).toBe("public, max-age=9");
   expect(await reordered.json()).toEqual(firstBody);
 });
+
+it("filters follow-ups by target (a carried target or the source record) before paging, keyed in the cache", async () => {
+  const env = makeEnv();
+  const data = env.ctx.repo!.findings[0]!.finding.data;
+  const source = data.id as string;
+  data.follow_ups = [
+    { title: "On state", question: "State?", why: "One.", targets: ["SPC-state"] },
+    { title: "On counter", question: "Counter?", why: "Two.", targets: ["SPC-counter"] },
+    { title: "On both", question: "Both?", why: "Three.", targets: ["SPC-counter", "SPC-state"] },
+  ];
+  const full = await getFollowUps(env);
+  expect(full.follow_ups).toHaveLength(3);
+
+  const counter = await getFollowUps(env, "/api/v1/follow-ups?target=SPC-counter");
+  expect(counter.follow_ups.map((f) => f.title.content)).toEqual([expect.stringContaining("On counter"), expect.stringContaining("On both")]);
+  const paged = await getFollowUps(env, "/api/v1/follow-ups?target=SPC-counter&limit=1&offset=1");
+  expect(paged.follow_ups.map((f) => f.title.content)).toEqual([expect.stringContaining("On both")]);
+  expect((await getFollowUps(env, `/api/v1/follow-ups?target=${source}`)).follow_ups).toHaveLength(3);
+  expect((await getFollowUps(env, "/api/v1/follow-ups?target=SPC-none")).follow_ups).toEqual([]);
+  expect(normalize(await getFollowUps(env, "/api/v1/follow-ups?target="))).toEqual(normalize(full));
+
+  const bad = await env.req("GET", "/api/v1/follow-ups?target=%2Fetc");
+  expect(bad.status).toBe(400);
+  expect(await bad.json()).toEqual({ error: "invalid-input", reason: "target: a record or graph node ID" });
+});

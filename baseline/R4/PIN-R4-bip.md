@@ -26,6 +26,8 @@ paths:
   "bip-XXXX/img/slh-dsa-signature.svg": "eaf181514fae5669885d8cd0f08e1af1341722b0"
   "bip-XXXX/img/wots-diagram-generic.svg": "a4cb9b55d426a7dc33b6bb0e0a2ca37c1e3e246c"
 license: "CC0-1.0 OR MIT"
+license_paths:
+  - "bip-XXXX.md"
 family: "A"
 bip_window: "4a01ad55578d83931ffa4b29f6a8931691725a12"
 adapter: null

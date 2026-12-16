@@ -12,6 +12,8 @@ object_format: "sha1"
 paths:
   "impl/shrincs.py": "2f5dc84e68deebd63dfca5cc67be5ac59e134b45"
 license: "CC0-1.0 OR MIT"
+license_paths:
+  - "impl/shrincs.py"
 family: "A"
 tier: "Tier-1"
 bip_window: "5a6878a03bb9e7be713b310f3d7ca31d8a05ec14"

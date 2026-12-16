@@ -1,0 +1,17 @@
+compiler: g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+flags: -std=c++20 -fsanitize=address -fno-omit-frame-pointer -g -O1
+program: stand-in, not bitcoin-dev and not shrincs_tests
+
+vector(48) size=48 capacity=48
+span.first(47) then read data()[47]: survived, byte 0x5a (the vector's last byte)
+
+vector(548) size=548 capacity=548
+span.first(547) then read data()[547]: survived, byte 0x7e
+
+span.first(0) on that 548-byte vector, then read data()[0]: survived, byte 0x33
+
+vector(47) size=47 capacity=47
+read data()[47]: AddressSanitizer heap-buffer-overflow, READ of size 1, 0 bytes after 47-byte region, abort
+
+malloc(47)
+read index 47: AddressSanitizer heap-buffer-overflow, READ of size 1, 0 bytes after 47-byte region, abort

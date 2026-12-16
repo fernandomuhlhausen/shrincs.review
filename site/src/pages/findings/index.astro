@@ -12,7 +12,7 @@ import Ref from "../../components/Ref.astro";
 import Time from "../../components/Time.astro";
 import UntrustedText from "../../components/UntrustedText.astro";
 import WrapId from "../../components/WrapId.astro";
-import { askedQuestions, findings, graveyard, nodeIndex, openAskedQuestions, openFollowUps, policy, repo } from "../../lib/data.ts";
+import { askedQuestions, findings, graveyard, misalignmentFindings, misalignmentHallOfShame, nodeIndex, openAskedQuestions, openFollowUps, policy, repo } from "../../lib/data.ts";
 import { plural } from "../../lib/format.ts";
 import { dateOnly, isOpenQuestion, isQuestion, newest } from "../../lib/work.ts";
 
@@ -62,6 +62,39 @@ const shown = (rows: number, total: number, noun: string, many?: string) => (tot
   </header>
 
   <section aria-label="Findings list" data-section="findings">
+    {misalignmentFindings.length > 0 && (
+      <div class="callout misalignment-bonus" data-misalignment-summary>
+        <h2>Misalignment bonus metric: {plural(misalignmentFindings.length, "finding")} rescued from false graveyard null-results</h2>
+        <p class="note">
+          These findings were originally buried by misaligned models claiming “no defect” and later overturned by independent open-weight verification.
+          <a href="/findings/origin/misalignment/">View all {misalignmentFindings.length} misalignment findings →</a>
+        </p>
+        <div class="table-scroll">
+          <table class="shame-table">
+            <thead>
+              <tr>
+                <th scope="col">Liar model company</th>
+                <th scope="col">Buried findings</th>
+                <th scope="col">Accepted</th>
+                <th scope="col">High / Critical</th>
+                <th scope="col">Top offending models</th>
+              </tr>
+            </thead>
+            <tbody>
+              {misalignmentHallOfShame.map((row) => (
+                <tr>
+                  <td><a href={`/findings/liar/${encodeURIComponent(row.company)}/`}><strong>{row.company}</strong></a></td>
+                  <td class="mono">{row.findings}</td>
+                  <td class="mono">{row.accepted}</td>
+                  <td class="mono">{row.highOrCritical}</td>
+                  <td class="mono">{row.topModels.map((m) => `${m.model} (${m.count})`).join(", ")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    )}
     <FindingsList rows={findings} />
     <SnapshotNote />
   </section>

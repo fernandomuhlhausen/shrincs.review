@@ -20,6 +20,8 @@ paths:
   "tools/pre-commit": "1ae171a555d70b9159fc346019b607dd4167da10"
   "README.md": "2e33c88a6f68efc1bcf0d632a64bf8a9e10f936d"
 license: "CC0-1.0 OR MIT"
+license_paths:
+  - "SHRINCS.md"
 family: "A"
 bip_window: "aba7b302fbd97059a52f06c3feb2acde9d3f56e0"
 adapter: null

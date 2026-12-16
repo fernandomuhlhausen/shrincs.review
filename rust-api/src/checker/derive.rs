@@ -7,7 +7,7 @@ use crate::{js::{self, DAY, Ms}, util::{Error, Object, Res, tier_rank}};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{cmp::Ordering, collections::{HashMap, HashSet}, rc::Rc, sync::{Arc, LazyLock}};
+use std::{cmp::Ordering, collections::{HashMap, HashSet}, rc::Rc, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct ReviewerInfo {
@@ -1029,8 +1029,12 @@ pub fn by_created(a: &RecordFile, b: &RecordFile) -> std::cmp::Ordering {
 /// guardrail amnesty (`promoted_to_finding: FND-nnnnnn`). Such a record is superseded as a "What Holds" claim
 /// (`derive_node_status` gives "deprecated"), while its original `null-result-accepted` payout stands untouched.
 pub fn is_amnesty_promoted_graveyard(node: &RecordFile) -> bool {
-    static FINDING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^FND-[0-9]{6,}$").unwrap());
-    node.str("type") == Some("graveyard") && node.str("promoted_to_finding").is_some_and(|f| FINDING.is_match(f))
+    node.str("type") == Some("graveyard") && node.str("promoted_to_finding").is_some_and(is_finding_id)
+}
+
+/// `/^FND-\d{6,}$/`
+pub fn is_finding_id(id: &str) -> bool {
+    id.strip_prefix("FND-").is_some_and(|n| n.len() >= 6 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A context built from repo records alone: badges and eligibility exceptions from governance/, the conflicts register. Live

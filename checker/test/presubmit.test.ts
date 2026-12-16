@@ -1,6 +1,6 @@
 // `presubmit` (issue 13531): the gate's PR-level rules on a local branch, read from git.
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -46,6 +46,14 @@ describe("presubmit", () => {
     write("graveyard/GRV-000001.md", record);
     commit(`TASK-000001 lead-research: nothing found\n\n${TRAILERS}`);
     expect(run(root)).toEqual({ errors: [], notes: [] });
+  });
+
+  it("reports an executable file as the gate does (issue 44220)", () => {
+    const { root, write, commit } = repo();
+    write("graveyard/GRV-000001.md", record);
+    chmodSync(join(root, "graveyard/GRV-000001.md"), 0o755);
+    commit(`TASK-000001 lead-research: nothing found\n\n${TRAILERS}`);
+    expect(rules(run(root))).toEqual(["paths.executable"]);
   });
 
   it("reports the rules the gate would fail on: trailers, title, form and paths (and commit count > 5)", () => {

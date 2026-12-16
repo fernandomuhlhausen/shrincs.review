@@ -29,7 +29,9 @@ base_refute_rate: { informational: 100, low: 200, medium: 450, high: 1200, criti
 # - review_mismatched_refute: penalty on reviewers who falsely dismissed ("invalid") a finding that is ultimately accepted.
 # - fact_check_overturn_bonus: extra per-overturned-approval bounty added to the refutation pool when fact-checkers overturn
 #   a bogus finding that had >=1 false "valid" review (strictly bounded so finder + wrong-reviewer penalties + pool <= 0).
-# - overclaim_haircut / review_calibration_bonus: -25% finder haircut when claimed_severity is 2+ tiers above verified_severity,
+# - overclaim_haircut / overclaim_one_tier_haircut / review_calibration_bonus: the finder's points are multiplied by
+#   overclaim_haircut (0.70, a 30% cut) when claimed_severity is 2+ tiers above verified_severity, and by
+#   overclaim_one_tier_haircut (0.85) when it is one tier above,
 #   and +0.75 pt calibration bonus (scaled by mission weight) to reviewers who accurately narrowed/calibrated the lower severity.
 review_mismatched_accept: { informational: -100, low: -200, medium: -500, high: -1000, critical: -1800 }
 review_mismatched_refute: { informational: -40, low: -75, medium: -175, high: -400, critical: -750 }
@@ -124,7 +126,8 @@ follow_up_credit: 100
 question_batch_full: 125
 
 # Cross-stratum breadth milestones (event breadth-bonus, subjects BREADTH-*): rewards contributors who land accepted
-# substantive outputs (verified low+ findings, vectors, adapters, proofs, explainers, syntheses, curated nodes) across
+# substantive outputs (verified low+ findings, vectors, adapters, proofs, explainers, syntheses; curated graph nodes
+# only when include_graph_nodes is true, which it is not) across
 # multiple strata rather than camping in a single bucket. Not an accepted output for tier promotion.
 breadth_bonus:
   two_strata: 300

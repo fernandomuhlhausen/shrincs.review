@@ -239,13 +239,14 @@ pub fn question_view(ctx: &Ctx, r: &EntryRow, boundary: Option<&str>) -> Res<Val
 
 /// Every question on the formal list, oldest first, one envelope boundary per response (GET /api/v1/questions,
 /// snapshot, export). A question waiting in the review queue or rejected there is not on it (ADR 0041).
-/// `boundary`: None draws one.
-pub fn question_views(ctx: &Ctx, boundary: Option<&str>) -> Res<Vec<Value>> {
+/// `boundary`: None draws one. `target`: only the questions about this record or graph node.
+pub fn question_views(ctx: &Ctx, boundary: Option<&str>, target: Option<&str>) -> Res<Vec<Value>> {
     let boundary = boundary.map_or_else(|| new_boundary(ctx), str::to_owned);
     let rows = ctx.db.all::<EntryRow>(
         "SELECT * FROM implementer_entries WHERE kind = 'question' AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved') ORDER BY at, id", [],
     )?;
-    rows.iter().map(|r| question_view(ctx, r, Some(&boundary))).collect()
+    let about = |r: &&EntryRow| target.is_none_or(|t| r.link.as_deref().is_some_and(|l| l.split(',').any(|x| x == t)));
+    rows.iter().filter(about).map(|r| question_view(ctx, r, Some(&boundary))).collect()
 }
 
 // ---- the review queue (ADR 0041) ---------------------------------------------------------------------------------------------

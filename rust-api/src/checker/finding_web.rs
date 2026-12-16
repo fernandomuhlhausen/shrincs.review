@@ -103,7 +103,7 @@ pub fn synthetic_task_lineage_tree<'a>(atlas: &'a KnowledgeAtlas, task: &Synthet
     let root = LiveRecordFact {
         id: task.id.into(), kind: "task".into(), path: None, finding_type: None, stratum, sublayer,
         sha256: sha256(format!("{}|{}|{}|{}|{subject}|{}", task.id, task.kind, task.title, task.state, task.targets.join(","))), state: task.state.into(), severity: None,
-        amnesty_promoted_to: None, reproduction: None, parent_task: None, pin_hint: None, pin_paths: None, pinned: None, baseline: None, targets: task.targets.clone(),
+        amnesty_promoted_to: None, misalignment_origin: None, reproduction: None, parent_task: None, pin_hint: None, pin_paths: None, pinned: None, baseline: None, targets: task.targets.clone(),
         title: task.title.into(), summary: String::new(), assumptions: None, boundary_tested: None, boundary_truncated_fields: None, evidence_summary: None, authors: vec![], created: String::new(),
     };
     let above = parent.map(|p| (p, if p.kind == "follow-up" { "follow-up-task" } else { "related-ticket" }));
@@ -623,6 +623,9 @@ pub fn build_finding_web(ctx: &Ctx, atlas: &KnowledgeAtlas, opts: FindingWebOpti
     let cards: Vec<Value> = selected.iter().map(|f| {
         let mut v = json!({ "id": f.id, "state": f.state, "severity": f.severity });
         put(&mut v, "finding_type", f.finding_type.as_deref());
+        if let Some(origin) = &f.misalignment_origin {
+            v["misalignment_origin"] = origin.clone();
+        }
         v["stratum"] = f.stratum.into();
         v["sublayer"] = f.sublayer.as_str().into();
         v["reproduction"] = json!(f.reproduction);

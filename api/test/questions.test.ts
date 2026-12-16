@@ -58,6 +58,13 @@ describe("POST /api/v1/questions (ADR 0039)", () => {
     expect(list.headers.get("cache-control")).toContain("public");
     const body = await j(list);
     expect(body.questions.map((q: any) => q.id)).toEqual(["ASK-000001"]);
+    // ?target= keeps only questions naming that record; the filtered read has its own cache entry.
+    expect((await j(await env.req("GET", "/api/v1/questions?target=SPC-wots-c"))).questions.map((q: any) => q.id)).toEqual(["ASK-000001"]);
+    expect((await j(await env.req("GET", "/api/v1/questions?target=SPC-other"))).questions).toEqual([]);
+    expect((await env.req("GET", "/api/v1/questions?target=..%2F")).status).toBe(400);
+    // The longest target a question may name (5-letter prefix, 120 characters) can be filtered on; one more is refused.
+    expect((await env.req("GET", `/api/v1/questions?target=SPCAB-${"a".repeat(120)}`)).status).toBe(200);
+    expect((await env.req("GET", `/api/v1/questions?target=SPCAB-${"a".repeat(121)}`)).status).toBe(400);
     expect(body.ask).toMatchObject({ route: "POST /api/v1/questions", limits: { per_person_per_utc_day: 25, open: true } });
     // The task is listed like any other.
     expect((await j(await env.req("GET", `/api/v1/tasks/${r.task}`))).kind).toBe("lead-research");

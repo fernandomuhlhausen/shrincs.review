@@ -70,6 +70,40 @@ strict no-vendoring hygiene (C17). Practical effect:
 `CHECKSIGMUX` (PIN-R0-csm) carries an in-document BSD-3-Clause notice and is quoted under the same 300/800 limits
 with Template A, naming BSD-3-Clause and implying no endorsement.
 
+**BSD-3-Clause terms for quotations from CHECKSIGMUX.** `leaf-version-0xc2.mediawiki` and
+`schnorr-bip340.mediawiki` in `pqc-workgroup/CHECKSIGMUX` at `81bcdb2182341e15ad38089888eac635d4da228413d8a03e904558b90e5d54b6`
+(PIN-R0-csm to PIN-R4-csm) name their author as conduition and state the licence as BSD-3-Clause, with no separate
+copyright line. Quotations from them in this repository are redistributed under these terms:
+
+```text
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following
+   disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+   following disclaimer in the documentation and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote
+   products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+**Which files a licence covers (`license_paths`).** A pin's `license` is what the upstream repository states, but a
+statement can cover only some of the pinned files. The pin's `license_paths` lists the files it covers; the checker
+quotes every other file of that pin, and any attribution that names no file, under the unlicensed limits (50/150
+words). At `5a6878a0` (`SHRINCS/shrincs-bip`) and `f3991612` (`SHRINCS/bips`) the Copyright section covers "this
+document and the SHRINCS reference code"; from `4a01ad55` on (including `aba7b302` and `7bfbd444`, pinned in R4) it
+says only "this document", so there the reference code, `docs/state.md`, `README.md` and `tools/*` are unlicensed.
+Each `CC0-1.0 OR MIT` and `BSD-3-Clause` pin lists its covered files accordingly (audited 2026-12-16 against the
+pinned commits).
+
 Files in `SHRINCS/shrincs-bip` without their own statement (`docs/state.md`, `gen_test_vectors.py`, `tests/**`,
 scripts) are treated as unlicensed: at most 50 words per quotation and 150 per node, Template A.
 CC BY 4.0 sources (`sa`, `sa-lean-1`, `sa-lean-2`) are limited to 50/150 words and always use Template B; their
@@ -150,3 +184,11 @@ with its integrity hash, is used unmodified under its own license, and is emitte
 
 npm packages used by the platform code keep their own licences inside `node_modules` (installed, not committed);
 `bun.lock` pins them.
+
+## Removal requests
+
+If you hold the rights to material quoted in a record here and want it removed or shortened, open an issue on this
+repository titled `Removal request: <record ID or path>` that names the material and your claim to it. A maintainer
+replaces or shortens the quotation in a pull request. A merged change stays in git history; removing it from history
+as well needs a history rewrite, which GitHub's [DMCA takedown process](https://docs.github.com/en/site-policy/content-removal-policies/dmca-takedown-policy)
+also covers if you prefer to go through GitHub.

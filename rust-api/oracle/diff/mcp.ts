@@ -87,8 +87,9 @@ function draft() {
     const lines = content.split("\n"), n = int(Math.min(lines.length, 60)), line = lines[n]!;
     const end = lines.indexOf("---", 1);
     const change: (() => void)[] = [
-      () => lines.splice(n, 1), () => lines.splice(n, 0, line), () => { lines[n] = line.replace(/R\d/, "R0"); }, () => { lines[n] = line.replace(/: .*/, `: ${pick(["", "x", "12", "[a, b]", "true", "\"", "2026-12-20", "{ a: 1 }"])}`); },
+      () => lines.splice(n, 1), () => lines.splice(n, 0, line), () => { lines[n] = line.replace(/R\d/, "R0"); }, () => { lines[n] = line.replace(/: .*/, `: ${pick([".nan", ".inf", "1e999", "~", "", "x", "12", "[a, b]", "true", "\"", "2026-12-20", "{ a: 1 }"])}`); },
       () => { const at = lines.findIndex((l) => l.startsWith("created:")); if (at > 0) lines[at] = `created: "${pick(["2026-12-13", "2026-12-14", "2026-12-16", "2026-12-17", "2026-12-20"])}"`; },
+      () => { const at = lines.findIndex((l) => l.startsWith("created:")); if (at > 0) lines[at] = `created: ${pick([".nan", ".inf", "-.inf", "~"])}`; },
       () => { const at = lines.findIndex((l) => l.includes("protocol_version:")); if (at > 0) lines[at] = lines[at]!.replace(/protocol_version:.*/, `protocol_version: "${pick(["0.3.4", "0.3.5", "0.3.6", "0.3.7", "0.4.0", "1.0"])}"`); },
       () => { lines[n] = line.replace(/[A-Z]+-[0-9]{4,}/, () => pick(["FND-000001", "FND-999999", "GRV-999999", anyId()])); },
       () => { lines[n] = line.replace(/blob: "?[0-9a-f]+"?/, "blob: \"0000000000000000000000000000000000000000\""); },

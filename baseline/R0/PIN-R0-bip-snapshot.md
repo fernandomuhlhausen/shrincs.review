@@ -13,6 +13,9 @@ paths:
   "bip-XXXX.md": "34ce7e825e2e23cf55670a3542eeffafefb51d43"
   "bip-XXXX/impl/shrincs.py": "d3191bd48c69aeb15b4cf50162a72b026fd30c37"
 license: "CC0-1.0 OR MIT"
+license_paths:
+  - "bip-XXXX.md"
+  - "bip-XXXX/impl/shrincs.py"
 family: "A"
 bip_window: "d0efccc"
 adapter: null

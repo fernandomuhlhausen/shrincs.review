@@ -22,12 +22,15 @@ Option 3.
 - **Package.** `bun run package -- --rust-api <binary>` adds `bin/shrincs-api` and `host/rust/`, both covered by
   `SHA256SUMS`, and `rust_api_sha256` in `release.json` and the manifest. Without the option the tarball is byte for byte
   what it was. The packager refuses a binary for another machine than `bin/bun`, a checkout in which `api/` and
-  `rust-api/` have different database migrations, and a binary that lacks one of them.
+  `rust-api/` have different database migrations, and a binary that lacks one of them or knows more.
 - **Switch.** `host/rust/shrincs-server.sh` takes `status`, `rust` or `typescript`. No drop-in means TypeScript.
   `install.sh` and the units are unchanged.
-- **The choice holds for one release.** The drop-in starts Rust only if `current` has the very binary it was written for.
-  On any other release the same drop-in starts TypeScript. So every new release begins on TypeScript, and the operator
-  switches again.
+- **The choice holds for one release and its files.** The drop-in holds the version and the SHA-256 of the
+  `bin/shrincs-api` and `host/rust/start.sh` that went on trial. Every start compares them, as `install.sh` can replace a
+  release under the same version. On another release, or if one of the files differs, is missing or cannot be read, the
+  same drop-in starts TypeScript and says so in the journal. So everything that was not on trial begins on TypeScript, and
+  the operator switches again. Installing the same files again keeps the choice. This guards against a mix-up, not against
+  someone with root on the host, and it does not cover `api.env` or the libraries of the system.
 - **On trial first.** The checksum, the binary and the addresses are checked while TypeScript still serves. The drop-in
   then goes to `/run`, and to `/etc` only when Rust is healthy. If Rust ends or is not healthy in 120 seconds, the
   command goes back to TypeScript. It runs as a systemd unit of its own, so it finishes when the SSM session is lost. A

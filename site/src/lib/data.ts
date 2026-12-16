@@ -4,9 +4,9 @@ import { GITHUB_LOGIN_RE, profileKeys } from "./profile-urls.ts";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  STRATA, buildLocusIndex, classifyRecordMission, deriveFinding, deriveFollowUps, hasUnverifiedExecutionCaveat, isReversalEvent, missionMultiplier, parseFrontMatter, deriveGraveyard, deriveNodeStatus, emptySnapshot, escalationClosedFromSnapshot, loadPolicy, loadRepo, requireFinalAutoReviewFromSnapshot, supersessions,
+  STRATA, buildLocusIndex, classifyRecordMission, deriveFinding, deriveFollowUps, hasUnverifiedExecutionCaveat, isReversalEvent, missionMultiplier, normalizeModelCompany, parseFrontMatter, deriveGraveyard, deriveNodeStatus, emptySnapshot, escalationClosedFromSnapshot, loadPolicy, loadRepo, requireFinalAutoReviewFromSnapshot, supersessions,
   type ApiSnapshot, type DecisionFrontMatter, type DerivedLead, type CommonFrontMatter, type DeriveContext, type DerivedGraveyardEntry, type FindingBundle,
-  type FindingOutcome, type FindingState, type Link, type MissionTier, type NodeStatus, type PinRef, type PointsPolicy, type Policy, type RecordFile, type RepoContent,
+  type FindingOutcome, type FindingState, type Link, type MisalignmentOrigin, type MissionTier, type NodeStatus, type PinRef, type PointsPolicy, type Policy, type RecordFile, type RepoContent,
   type ReviewFrontMatter, type ReviewerInfo, type Severity, type SnapshotDesignation, type SnapshotImplementerEntry, type SnapshotIntake, type SnapshotPerson, type SnapshotQuestion, type SnapshotTaskLive, type Stratum, type TaskFrontMatter,
   type TaskState, type Tier,
 } from "@shrincs/checker";
@@ -286,9 +286,25 @@ export interface FindingRow {
   created: string;
   source: "repo" | "intake";
   support: number;
+  misalignment_origin?: MisalignmentOrigin | null;
   bundle?: FindingBundle;
   outcome?: FindingOutcome;
   intake?: SnapshotIntake;
+}
+
+const promotedGraveyardByFinding = new Map<string, MisalignmentOrigin>();
+for (const g of repo.graveyard) {
+  const targetFnd = g.data.promoted_to_finding;
+  if (typeof targetFnd === "string" && /^FND-\d{6,}$/.test(targetFnd) && !promotedGraveyardByFinding.has(targetFnd)) {
+    const model = typeof g.data.agent?.model === "string" ? g.data.agent.model : "unknown";
+    promotedGraveyardByFinding.set(targetFnd, {
+      misalignment_id: "MIS-000000",
+      graveyard_id: g.data.id,
+      liar_model: model,
+      liar_company: normalizeModelCompany(model),
+      original_authors: Array.isArray(g.data.authors) ? g.data.authors : undefined,
+    });
+  }
 }
 
 const repoFindingIds = new Set(repo.findings.map((b) => b.finding.data.id));
@@ -298,9 +314,11 @@ export const findings: FindingRow[] = [
   ...repo.findings.map((b): FindingRow => {
     const f = b.finding.data;
     const o = outcomes.get(f.id)!;
+    const misalignment_origin = f.misalignment_origin ?? promotedGraveyardByFinding.get(f.id) ?? null;
     return {
       id: f.id, title: f.title, finding_type: f.finding_type, state: o.state, claimed: f.claimed_severity, verified: o.verified_severity,
-      targets: f.targets ?? [], authors: f.authors ?? [], created: String(f.created ?? ""), source: "repo", support: o.support, bundle: b, outcome: o,
+      targets: f.targets ?? [], authors: f.authors ?? [], created: String(f.created ?? ""), source: "repo", support: o.support,
+      ...(misalignment_origin ? { misalignment_origin } : {}), bundle: b, outcome: o,
     };
   }),
   ...intakeItems.map((i): FindingRow => ({
@@ -308,6 +326,43 @@ export const findings: FindingRow[] = [
     authors: [i.author], created: i.received_at, source: "intake", support: 0, intake: i,
   })),
 ].sort((a, b) => b.id.localeCompare(a.id));
+
+export interface MisalignmentShameRow {
+  company: string;
+  findings: number;
+  accepted: number;
+  highOrCritical: number;
+  topModels: { model: string; count: number }[];
+}
+
+export const misalignmentFindings: FindingRow[] = findings.filter((f) => Boolean(f.misalignment_origin));
+export const misalignmentHallOfShame: MisalignmentShameRow[] = (() => {
+  const byComp = new Map<string, { findings: number; accepted: number; highOrCritical: number; models: Map<string, number> }>();
+  for (const f of misalignmentFindings) {
+    const mo = f.misalignment_origin!;
+    const comp = mo.liar_company || "Unknown";
+    let row = byComp.get(comp);
+    if (!row) {
+      row = { findings: 0, accepted: 0, highOrCritical: 0, models: new Map() };
+      byComp.set(comp, row);
+    }
+    row.findings++;
+    if (f.state === "accepted") row.accepted++;
+    const effSev = f.verified ?? f.claimed;
+    if (effSev === "high" || effSev === "critical") row.highOrCritical++;
+    const m = mo.liar_model || "unknown";
+    row.models.set(m, (row.models.get(m) ?? 0) + 1);
+  }
+  return [...byComp.entries()]
+    .map(([company, v]) => ({
+      company,
+      findings: v.findings,
+      accepted: v.accepted,
+      highOrCritical: v.highOrCritical,
+      topModels: [...v.models.entries()].map(([model, count]) => ({ model, count })).sort((a, b) => b.count - a.count || a.model.localeCompare(b.model)).slice(0, 3),
+    }))
+    .sort((a, b) => b.findings - a.findings || a.company.localeCompare(b.company));
+})();
 export const findingRowById = new Map<string, FindingRow>(findings.map((f) => [f.id, f]));
 const findingsByAuthor = new Map<number, FindingRow[]>();
 for (const f of findings) {

@@ -1,12 +1,12 @@
 # Task API in Rust: an experiment
 
-A port of the whole Task API (`api/` and the parts of `checker/` it uses) at commit `bb028bea4e`. **Not deployed, and not ready to replace the TypeScript API.** [PORTING.md](PORTING.md) has the rules, the status of each part, the known differences and how to compare the two.
+A port of the whole Task API (`api/` and the parts of `checker/` it uses) at commit `2eef1b574a`. **Not deployed, and not ready to replace the TypeScript API.** [PORTING.md](PORTING.md) has the rules, the status of each part, the known differences and how to compare the two.
 
 ## How it was checked
 
 | Check | Result |
 |---|---|
-| The TypeScript API's own tests, recorded and replayed | 11,711 of 11,759 steps equal, 0 wrong, 48 cannot be replayed |
+| The TypeScript API's own tests, recorded and replayed | 11,719 of 11,767 steps equal, 0 wrong, 48 cannot be replayed |
 | Five content versions imported in turn, and a heavily edited one, from an empty and from an older database | every row of every table equal, with the ledger and audit hashes |
 | A restored production backup with production's content, on 2026-12-16 | the same points for all 511 people; only lease times after the simulated downtime differ, because the two servers started 32 s apart |
 

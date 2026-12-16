@@ -14,7 +14,7 @@ pub const CALLS: &[Call] = &[
     ("snapshot.lastSignedProtocolVersion", |ctx, _| Ok(json!(snapshot::last_signed_protocol_version(ctx)?))),
     ("snapshot.ledgerEntries", |ctx, _| Ok(ops::ledger_entries(ctx)?.into())),
     ("snapshot.statusObject", |ctx, _| snapshot::status_object(ctx)),
-    ("snapshot.followUpItems", |ctx, a| Ok(snapshot::follow_up_items(ctx, a.get::<Option<String>>(0)?.as_deref()).into())),
+    ("snapshot.followUpItems", |ctx, a| Ok(snapshot::follow_up_items(ctx, a.get::<Option<String>>(0)?.as_deref(), a.get::<Option<String>>(1)?.as_deref()).into())),
     ("snapshot.intakeItems", |ctx, _| Ok(snapshot::intake_items(ctx)?.into())),
     ("snapshot.snapshotLeases", |ctx, a| {
         let o = a.get::<Option<Object>>(0)?.unwrap_or_default();

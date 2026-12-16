@@ -214,20 +214,21 @@ export function intakeItems(ctx: Ctx): SnapshotIntake[] {
   return runSqlRead(ctx.db, readIntake());
 }
 
-function projectFollowUpPage(ctx: Ctx, boundary: string | undefined, offset: number, limit?: number): SnapshotFollowUp[] {
+function projectFollowUpPage(ctx: Ctx, boundary: string | undefined, offset: number, limit?: number, target?: string): SnapshotFollowUp[] {
   if (!ctx.repo) return [];
-  const leads = deriveFollowUps(ctx.repo);
+  const all = deriveFollowUps(ctx.repo);
+  const leads = target ? all.filter((l) => l.source === target || l.targets.includes(target)) : all;
   return followUpViews(limit === undefined ? leads.slice(offset) : leads.slice(offset, offset + limit), boundary);
 }
 
 /** Derived follow-up leads from the last imported main (ADR 0016), text in untrusted envelopes with one boundary. */
-export function followUpItems(ctx: Ctx, boundary?: string): SnapshotFollowUp[] {
-  return projectFollowUpPage(ctx, boundary, 0);
+export function followUpItems(ctx: Ctx, boundary?: string, target?: string): SnapshotFollowUp[] {
+  return projectFollowUpPage(ctx, boundary, 0, undefined, target);
 }
 
 /** One opt-in page of derived follow-ups, slicing before untrusted envelopes are built for discarded rows. */
-export function followUpItemsPage(ctx: Ctx, offset: number, limit: number, boundary?: string): SnapshotFollowUp[] {
-  return projectFollowUpPage(ctx, boundary, offset, limit);
+export function followUpItemsPage(ctx: Ctx, offset: number, limit: number, boundary?: string, target?: string): SnapshotFollowUp[] {
+  return projectFollowUpPage(ctx, boundary, offset, limit, target);
 }
 
 /** One instant for status, lease cutoffs and time-dependent public profiles. */

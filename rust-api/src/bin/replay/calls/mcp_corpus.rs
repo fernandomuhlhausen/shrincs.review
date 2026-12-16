@@ -15,7 +15,7 @@ fn atlas(a: &KnowledgeAtlas) -> Value {
             all["pin_refs"] = pins;
         }
         let sources = ["evidence_summary", "pin_refs", "baseline"];
-        let mut keys = vec!["id", "kind", "path", "finding_type", "stratum", "sublayer", "sha256", "state", "severity", "amnesty_promoted_to", "reproduction"];
+        let mut keys = vec!["id", "kind", "path", "finding_type", "stratum", "sublayer", "sha256", "state", "severity", "amnesty_promoted_to", "misalignment_origin", "reproduction"];
         if r.evidence_summary.is_some() {
             keys.extend(sources);
         }

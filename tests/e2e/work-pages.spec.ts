@@ -62,7 +62,7 @@ test("the filters are plain links to the facet pages, with counts; no tabs, chip
   const filters = page.locator("[data-filters]");
   const hrefs = await filters.locator("a").evaluateAll((as) => as.map((a) => a.getAttribute("href") ?? ""));
   expect(hrefs.length).toBeGreaterThan(8);
-  for (const h of hrefs) expect(h).toMatch(/^\/findings\/(about|type|state|claimed|verified|target|finder)\/[^/]+\/$/);
+  for (const h of hrefs) expect(h).toMatch(/^\/findings\/(about|type|state|claimed|verified|target|finder|origin|liar)\/[^/]+\/$/);
   await expect(filters.locator("[aria-current]")).toHaveCount(0);
   await expect(page.locator("main nav, main [role='tablist'], main [role='tab'], main .chip, main .tabs")).toHaveCount(0);
   await expect(page.locator("main [aria-current='page']")).toHaveCount(0);

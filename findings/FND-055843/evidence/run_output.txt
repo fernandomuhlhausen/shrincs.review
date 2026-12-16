@@ -1,0 +1,23 @@
+=== FND-055843: -signetblocktime vs Fixed 600s P2P Timers ===
+Valid divisors checked (all divide 1,209,600 s): [600, 150, 60, 30]
+
+1. Stale-tip polling (TipMayBeStale = 3 * nPowTargetSpacing vs STALE_CHECK_INTERVAL = 600 s):
+   Spacing  Threshold    Poll/Thresh    Cont. Worst      Blocks (ratio)     45s-Tick Worst
+   600s     1800s (3.0b) 0.333x         2400s            4.00b (1.333x)     2430s (4.05b) 
+   150s     450s (3.0b)  1.333x         1050s            7.00b (2.333x)     1080s (7.20b) 
+   60s      180s (3.0b)  3.333x         780s             13.00b (4.333x)    810s (13.50b) 
+   30s      90s (3.0b)   6.667x         690s             23.00b (7.667x)    720s (24.00b) 
+
+2. Companion fixed-600s P2P timers expressed in block intervals:
+   Timer                                  At 600s    At 150s    At 60s     150s/600s 
+   CHAIN_SYNC_TIMEOUT (20m)               2.00b      8.00b      20.00b     4.00x     
+   ConsiderEviction total (20m+2m)        2.20b      8.80b      22.00b     4.00x     
+   HEADERS_DOWNLOAD_TIMEOUT_BASE (15m)    1.50b      6.00b      15.00b     4.00x     
+   ReattemptInitialBroadcast min (10m)    1.00b      4.00b      10.00b     4.00x     
+   ReattemptInitialBroadcast max (15m)    1.50b      6.00b      15.00b     4.00x     
+
+3. Mixed scaling in m_headers_sync_timeout (L6163-6169) at 24h lag:
+   600s spacing: base=900.000s (1.50b) + per_header=0.144s (144 headers)
+   150s spacing: base=900.000s (6.00b) + per_header=0.576s (576 headers, 4.00x scaled)
+
+ALL CHECKS PASSED.

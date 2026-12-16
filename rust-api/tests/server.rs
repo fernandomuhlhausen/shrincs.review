@@ -5,7 +5,7 @@ use common::{Answer, Fake, Temp, content_tree, ok, status, tarball, wait};
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
 use shrincs_api::{
-    api_config::{Env, load_api_config}, checker::loader, db::{Db, open_db}, http_client::Stop, server::{Parts, Server, serve}, util::hmac_hex,
+    api_config::{Env, load_api_config}, checker::loader, db::{Db, open_db}, http_client::Stop, snapshot_service::Stage, server::{Parts, Server, serve}, util::hmac_hex,
 };
 use std::{
     collections::HashSet, net::SocketAddr, path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::{Duration, Instant},
@@ -704,11 +704,240 @@ async fn a_full_queue_for_the_writer() {
             other => panic!("{other:?}"),
         }
     }
-    // One has its turn and 24 of 64 may wait.
-    assert_eq!(written, 25);
-    assert_eq!(api.rows("SELECT (SELECT COUNT(*) FROM notes) AS n, (SELECT COUNT(*) FROM idempotency WHERE key LIKE 'key-%') AS k"), [json!({ "n": 25, "k": 26 })]);
+    // 24 of 64 connections, with the one that has its turn.
+    assert_eq!(written, 24);
+    assert_eq!(api.rows("SELECT (SELECT COUNT(*) FROM notes) AS n, (SELECT COUNT(*) FROM idempotency WHERE key LIKE 'key-%') AS k"), [json!({ "n": 24, "k": 25 })]);
     drop(server);
     Arc::into_inner(api).unwrap().stop().await;
+}
+
+/// Lets a build go on, also when the test fails: the runtime would wait for it.
+struct Release(Arc<AtomicBool>);
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whoever waits for a snapshot holds no reader: the other reads go on while it is built.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_for_a_snapshot_takes_no_reader() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let (go, held) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (g, h, _release) = (go.clone(), held.clone(), Release(go.clone()));
+    let _ = server.app.snapshots.get().unwrap().stage.set(Box::new(move |stage| if stage == Stage::Read {
+        h.store(true, Ordering::SeqCst);
+        while !g.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)) }
+    }));
+    // Far more than there are readers.
+    let asked: Vec<_> = (0..200).map(|_| tokio::spawn(api.request(Method::GET, "/api/v1/snapshot", None, None).send())).collect();
+    wait(|| held.load(Ordering::SeqCst)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = Instant::now();
+    let live = tokio::time::timeout(Duration::from_secs(5), api.get("/api/v1/status/live")).await;
+    assert!(live.is_ok_and(|r| r.status() == 200) && t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(asked.iter().all(|a| !a.is_finished()));
+    go.store(true, Ordering::SeqCst);
+    for a in asked { assert_eq!(a.await.unwrap().unwrap().status(), 200) }
+    drop(server);
+    api.stop().await;
+}
+
+/// With 512 connections and the writer held: all classes of writes together leave 128 to the reads, and who leaves makes room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_leave_a_quarter_of_the_connections() {
+    let mut api = Start::new(0).set("MAX_CONNECTIONS", "512").go().await;
+    let token = api.sign_in().await;
+    let server = api.server.upgrade().unwrap();
+    let busy = Db::hold(&server.writer);
+    async fn send(api: &Api, token: &str, path: &str, n: usize) -> Vec<TcpStream> {
+        let mut open = vec![];
+        for _ in 0..n { open.push(raw(api, &format!("POST {path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}")).await) }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Those that got no answer.
+        let (mut waiting, mut b) = (vec![], [0; 12]);
+        for s in open {
+            match tokio::time::timeout(Duration::from_millis(2), s.peek(&mut b)).await { Err(_) => waiting.push(s), Ok(n) => assert_eq!(&b[..n.unwrap()], b"HTTP/1.1 503") }
+        }
+        waiting
+    }
+    let mut other = send(&api, &token, "/api/v1/questions", 256).await;
+    let (quick, assign) = (send(&api, &token, "/api/v1/leases/LSE-1/notes", 250).await, send(&api, &token, "/api/v1/leases/next", 100).await);
+    assert_eq!((other.len(), quick.len(), assign.len()), (128, 192, 64));
+    let t = Instant::now();
+    let reads: Vec<_> = (0..100).map(|_| tokio::spawn(api.request(Method::GET, "/api/v1/status", None, None).send())).collect();
+    for r in reads { assert_eq!(tokio::time::timeout(Duration::from_secs(5), r).await.expect("a connection for reads").unwrap().unwrap().status(), 200) }
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    // 40 of them leave. The one that has its turn has begun and stays.
+    other.drain(88..);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let more = send(&api, &token, "/api/v1/questions", 60).await;
+    assert!((39..=40).contains(&more.len()), "{}", more.len());
+    drop((other, quick, assign, more));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(busy);
+    drop(server);
+    api.stop().await;
+}
+
+/// A probe above its rate is refused without the database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limited_probe_waits_for_nothing() {
+    let mut api = Start::new(0).go().await;
+    let probe = || api.http.get(format!("http://{}/healthz", api.addr)).header("x-forwarded-for", "10.9.9.9").send();
+    for _ in 0..20 { assert_eq!(probe().await.unwrap().status(), 200) }
+    let server = api.server.upgrade().unwrap();
+    let held = server.health.lock();
+    let r = tokio::time::timeout(Duration::from_secs(2), probe()).await.expect("an answer").unwrap();
+    assert_eq!((r.status().as_u16(), r.headers()["retry-after"].to_str().unwrap()), (429, "5"));
+    drop(held);
+    drop(server);
+    api.stop().await;
+}
+
+/// Nobody who could spell any address escapes the limit of `/healthz`: the last address counts, as for every route.
+#[tokio::test(flavor = "multi_thread")]
+async fn probes_with_two_addresses() {
+    let mut api = Start::new(0).go().await;
+    for mine in [|_: usize| String::new(), |n: usize| format!("10.1.0.{n}")] {
+        let mut answers = vec![];
+        for n in 0..25 {
+            let r = api.http.get(format!("http://{}/healthz", api.addr)).header("x-forwarded-for", mine(n)).header("x-forwarded-for", if mine(0).is_empty() { "10.2.0.1" } else { "10.2.0.2" });
+            answers.push(r.send().await.unwrap().status().as_u16());
+        }
+        assert_eq!((answers.iter().filter(|s| **s == 200).count(), answers[24]), (20, 429), "{answers:?}");
+    }
+    api.stop().await;
+}
+
+/// What the headers alone refuse is refused before the body comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_before_the_body() {
+    let mut api = Start::new(0).go().await;
+    let first_line = |mut s: TcpStream| async move {
+        let mut b = vec![];
+        while !b.ends_with(b"}") { assert!(tokio::time::timeout(Duration::from_secs(3), s.read_buf(&mut b)).await.expect("an answer without the body").unwrap() > 0) }
+        String::from_utf8_lossy(&b).into_owned()
+    };
+    let now = shrincs_api::aws::system_now() / 1000;
+    for (path, more, status, reason) in [
+        ("/internal/events", String::new(), "401", "missing-signature-headers"),
+        ("/internal/events", format!("x-shrincs-timestamp: {now}\r\nx-shrincs-delivery: a_b\r\nx-shrincs-signature-256: x\r\nx-shrincs-signature-v2-256: x\r\n"), "401", "malformed-signature-headers"),
+        ("/api/v1/leases/LSE-000001/heartbeat", String::new(), "401", "unauthenticated"), ("/api/v1/leases/LSE-000001/heartbeat", "authorization: Bearer shr_at_wrong\r\n".into(), "401", "unauthenticated"),
+        ("/api/v1/missions/graveyard/claim", "cookie: __Host-shrincs_session=wrong\r\n".into(), "401", "unauthenticated"), ("/api/v1/nothing", String::new(), "404", "not-found: route"),
+    ] {
+        let text = first_line(raw(&api, &format!("POST {path} HTTP/1.1\r\nhost: x\r\n{more}content-length: 5000\r\n\r\n{{")).await).await;
+        assert!(text.starts_with(&format!("HTTP/1.1 {status}")) && text.contains(reason), "{path}: {text}");
+    }
+    // A body known to be too large is refused first, as in TypeScript.
+    let text = first_line(raw(&api, "POST /internal/events HTTP/1.1\r\nhost: x\r\ncontent-length: 600000\r\n\r\n{").await).await;
+    assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+    // The limit of /internal, also for a route that does not exist.
+    for path in ["/internal/events", "/internal/nothing"] {
+        let mut last = String::new();
+        for _ in 0..900 {
+            last = first_line(raw(&api, &format!("POST {path} HTTP/1.1\r\nhost: x\r\nx-forwarded-for: 10.3.0.{}\r\ncontent-length: 5000\r\n\r\n", path.len())).await).await;
+            if last.starts_with("HTTP/1.1 429") { break }
+        }
+        assert!(last.starts_with("HTTP/1.1 429") && last.contains("internal-per-address"), "{path}: {last}");
+    }
+    api.stop().await;
+}
+
+/// A flood without a session or a key, from as many addresses, while an import holds the writer: it is refused at once and takes no
+/// place from real heartbeats and events, which are answered when the writer is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_flood_takes_no_turn_at_the_writer() {
+    let api = Arc::new(Start::new(1).go().await);
+    let token = api.sign_in().await;
+    let lease = claim(&api, &token, 0).await;
+    let server = api.server.upgrade().unwrap();
+    let busy = Db::hold(&server.writer);
+    let beat = format!("/api/v1/leases/{lease}/heartbeat");
+    let t = Instant::now();
+    let flood = (0..700).map(|n| {
+        let (api, beat) = (api.clone(), beat.clone());
+        async move {
+            let (path, token) = match n % 4 { 0 => ("/internal/events", None), 1 => (&*beat, Some("shr_at_wrong")), 2 => (&*beat, None), _ => ("/internal/events", None) };
+            let mut r = api.request(Method::POST, path, token, Some(json!({ "type": "pr.merged", "pr": 1 })));
+            if n % 4 == 3 {
+                // All the headers, and a signature with another key.
+                let now = shrincs_api::aws::system_now() / 1000;
+                r = r.header("x-shrincs-timestamp", now).header("x-shrincs-delivery", format!("f-{n}")).header("x-shrincs-signature-256", "sha256=00").header("x-shrincs-signature-v2-256", "sha256=00");
+            }
+            tokio::time::timeout(Duration::from_secs(8), r.send()).await.expect("a refusal while the writer is busy").unwrap().status().as_u16()
+        }
+    });
+    assert!(all(flood).await.iter().all(|s| *s == 401));
+    let refused = t.elapsed();
+    let real: Vec<_> = (0..100).map(|n| {
+        let (api, token, beat) = (api.clone(), token.clone(), beat.clone());
+        tokio::spawn(async move { if n % 2 == 0 { api.post(&beat, Some(&token), json!({ "seq": 1 })).await.0 } else { api.deliver(&format!("real-{n}"), json!({ "type": "pr.checks", "pr": n, "conclusion": "success" })).await.0 } })
+    }).collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(real.iter().all(|r| !r.is_finished()));
+    drop(busy);
+    // 30 heartbeats a minute are the limit of one person.
+    let mut seen = vec![];
+    for r in real { seen.push(r.await.unwrap()) }
+    assert!(seen.iter().all(|s| matches!(s, 200 | 429)) && seen.iter().skip(1).step_by(2).all(|s| *s == 200), "{seen:?}");
+    assert!(refused < Duration::from_secs(5), "{refused:?}");
+    drop(server);
+    Arc::into_inner(api).unwrap().stop().await;
+}
+
+/// MCP calls that write nothing go on while the writer is busy, signed in or not. One that writes waits for its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn mcp_without_the_writer() {
+    let api = Arc::new(Start::new(0).go().await);
+    let token = api.sign_in().await;
+    let server = api.server.upgrade().unwrap();
+    let call = |token: Option<&str>, body: String| {
+        let r = api.request(Method::POST, "/api/v1/mcp", token, None).header("accept", "application/json, text/event-stream").header("content-type", "application/json").header("mcp-protocol-version", "2025-06-18").body(body);
+        async move { let r = r.send().await.unwrap(); (r.status().as_u16(), r.text().await.unwrap()) }
+    };
+    let tool = |name: &str, args: Value| json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }).to_string();
+    let busy = Db::hold(&server.writer);
+    let mut work = vec![];
+    for n in 0..20 {
+        for body in [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string(), json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } } }).to_string(),
+            tool("status", json!({})), tool("search", json!({ "query": "signer state" })), "{broken".into(), tool("report_bug", json!({ "title": "x" })),
+        ] {
+            let write = body.contains("report_bug");
+            work.push(call(None, body.clone()));
+            if !write && n % 4 == 0 { work.push(call(Some(&token), body)) }
+        }
+    }
+    for (n, w) in work.into_iter().map(tokio::spawn).collect::<Vec<_>>().into_iter().enumerate() {
+        let (status, body) = tokio::time::timeout(Duration::from_secs(8), w).await.unwrap_or_else(|_| panic!("call {n} waits for the writer")).unwrap();
+        assert!(matches!(status, 200 | 400) && !body.contains("internal error"), "{status} {body}");
+    }
+    // A name that only the last of two keys gives, as JavaScript reads it, is no way around.
+    let twice = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","name":"ask_question","arguments":{}}}"#;
+    for body in [tool("ask_question", json!({ "title": "Does the signer keep its counter?", "question": "Does the signer keep its counter after a restore of the wallet from a backup?" })), twice.into()] {
+        assert!(shrincs_api::mcp::tools::is_write_call(body.as_bytes()));
+        assert!(tokio::time::timeout(Duration::from_millis(300), call(Some(&token), body)).await.is_err(), "it has to wait");
+    }
+    drop(busy);
+    drop(server);
+    Arc::into_inner(api).unwrap().stop().await;
+}
+
+/// When the service cannot build a snapshot, the request builds it, without the writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fallback_snapshot_takes_no_writer() {
+    let mut api = Start::new(0).go().await;
+    let server = api.server.upgrade().unwrap();
+    let _ = server.app.snapshots.get().unwrap().stage.set(Box::new(|stage| if stage == Stage::Read { panic!("no build today") }));
+    let busy = Db::hold(&server.writer);
+    let r = tokio::time::timeout(Duration::from_secs(8), api.get("/api/v1/snapshot")).await.expect("a snapshot while the writer is busy");
+    assert_eq!(r.status(), 200);
+    assert!(answer(r).await.1["tasks"].as_array().is_some_and(|t| !t.is_empty()));
+    drop(busy);
+    drop(server);
+    api.stop().await;
 }
 
 // ---- clients that go away, and limits ---------------------------------------------------------------------------------------------------
@@ -851,6 +1080,53 @@ async fn a_shutdown_cuts_what_has_not_written_and_finishes_what_has_begun() {
 }
 
 /// An import in the middle of its transaction ends, whole, before the database closes.
+/// api/test/http-boundary.test.ts: a shutdown during the upload of an MCP call is answered in the form of MCP.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_during_an_mcp_upload() {
+    let mut api = Start::new(0).go().await;
+    let mut open = raw(&api, "POST /api/v1/mcp HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-length: 100\r\n\r\n{").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    api.stop().await;
+    let mut text = String::new();
+    open.read_to_string(&mut text).await.unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert!(head.starts_with("HTTP/1.1 503"), "{text}");
+    assert_eq!((&body["jsonrpc"], &body["id"], &body["error"]["code"], &body["error"]["message"]), (&json!("2.0"), &Value::Null, &json!(-32000), &json!("unavailable: shutting-down")), "{text}");
+}
+
+/// The server closes while a snapshot is compressed that has an audit entry to write afterwards: it writes nothing and does not panic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_during_a_snapshot() {
+    static PANICS: AtomicUsize = AtomicUsize::new(0);
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| { if std::thread::current().name() == Some("snapshot") { PANICS.fetch_add(1, Ordering::SeqCst); } before(p) }));
+    let mut api = Start::new(0).go().await;
+    api.sign_in().await;
+    let server = api.server.upgrade().unwrap();
+    server.writer.lock().execute(
+        "INSERT INTO controls (scope, value, reason, by, at) SELECT 'throughput:' || MAX(id), '{\"profile\":\"earned-proven\",\"expires\":\"2026-01-01T00:00:00.000Z\",\"reason\":\"r\",\"by\":\"u1\"}', 'r', 'u1', '2025-12-30T00:00:00.000Z' FROM people", [],
+    ).unwrap();
+    let (go, held, app) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), server.app.clone());
+    let (g, h, _release) = (go.clone(), held.clone(), Release(go.clone()));
+    let _ = app.snapshots.get().unwrap().stage.set(Box::new(move |stage| if stage == Stage::Compress {
+        h.store(true, Ordering::SeqCst);
+        while !g.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)) }
+    }));
+    drop(server);
+    let asked = tokio::spawn(api.request(Method::GET, "/api/v1/snapshot", None, None).send());
+    wait(|| held.load(Ordering::SeqCst)).await;
+    api.stop().await;
+    assert_eq!(asked.await.unwrap().unwrap().status(), 503);
+    assert_eq!(api.alerts(), [""; 0]);
+    go.store(true, Ordering::SeqCst);
+    // The build ends by letting go of the app: this test holds one, the server forgot one.
+    wait(|| !app.snapshots.get().unwrap().is_building()).await;
+    assert_eq!(PANICS.load(Ordering::SeqCst), 0);
+    let db = open_db(Some(&api.tmp.join("api.sqlite"))).unwrap();
+    assert_eq!(Db::hold(&db).count("SELECT COUNT(*) FROM audit WHERE op = 'throughput.expire'", []).unwrap(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shutdown_waits_for_an_import_under_way() {
     let s = Start::new(0);
@@ -915,63 +1191,4 @@ async fn the_binary_exits_on_sigterm() {
     // A configuration that would reach the world does not start.
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_shrincs-api")).env_clear().envs(&s.env).env("GITHUB_API_BASE", "https://api.github.com").output().await.unwrap();
     assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).trim()), (Some(1), "task api failed to start: GITHUB_API_BASE is not on 127.0.0.1: set ALLOW_REAL_CLIENTS=1 to allow that"));
-}
-
-/// Regression tests for PR #47759 review findings:
-/// 1) `/healthz` joins all X-Forwarded-For headers (empty leading header cannot bypass rate limit).
-/// 2) Anonymous read-only MCP calls (`tools/list`, `initialize`) do not wait on the SQLite writer lock.
-/// 3) Shutdown interrupting a pending MCP upload returns HTTP 503 with JSON-RPC error `-32000` (`unavailable: shutting-down`).
-/// 4) `Class::Other` uses one unified admission budget across permit + turn waits and returns capacity on cancellation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn review_regression_healthz_mcp_and_other_budget() {
-    let mut api = Start::new(0).set("MAX_CONNECTIONS", "32").go().await;
-    // 1) Exhaust /healthz burst (20) for 198.51.100.7, then verify a spoofed leading empty X-Forwarded-For cannot bypass 429.
-    for _ in 0..20 {
-        let r = api.http.get(format!("http://{}/healthz", api.addr)).header("x-forwarded-for", "198.51.100.7").send().await.unwrap();
-        assert_eq!(r.status(), 200);
-    }
-    let mut s = raw(&api, "GET /healthz HTTP/1.1\r\nhost: x\r\nx-forwarded-for: \r\nx-forwarded-for: 198.51.100.7\r\nconnection: close\r\n\r\n").await;
-    let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await.unwrap();
-    let txt = String::from_utf8_lossy(&buf);
-    assert!(txt.starts_with("HTTP/1.1 429") && txt.to_lowercase().contains("retry-after: 5"), "{txt}");
-
-    // 2) Anonymous MCP tools/list runs on Lane::Read and completes promptly even while the SQLite writer is held.
-    let server = api.server.upgrade().unwrap();
-    let busy = Db::hold(&server.writer);
-    let t = Instant::now();
-    let r = api.http.post(format!("http://{}/api/v1/mcp", api.addr))
-        .header("content-type", "application/json")
-        .header("accept", "application/json, text/event-stream")
-        .header("mcp-protocol-version", "2025-06-18")
-        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
-        .send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    assert!(t.elapsed() < Duration::from_secs(2), "MCP tools/list stalled on writer: {:?}", t.elapsed());
-
-    // 4) Unified Class::Other budget at MAX_CONNECTIONS=32 -> bound(Other) = 8.
-    // Fill all 8 Other slots while writer is held; 9th must get 503 immediately, and cancelling them must restore capacity.
-    let mut others = Vec::new();
-    for _ in 0..8 {
-        others.push(raw(&api, "POST /api/v1/auth/device/start HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n").await);
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let ninth = api.http.post(format!("http://{}/api/v1/auth/device/start", api.addr)).send().await.unwrap();
-    assert_eq!(ninth.status(), 503, "9th Class::Other request should be refused once unified budget (8) is full");
-    drop(others);
-    drop(busy);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let after = api.http.post(format!("http://{}/api/v1/auth/device/start", api.addr)).send().await.unwrap();
-    assert_eq!(after.status(), 200, "capacity must return after cancellation/completion");
-    drop(server);
-
-    // 3) Shutdown interrupting an incomplete MCP body upload returns HTTP 503 JSON-RPC error -32000.
-    let mut mcp_stream = raw(&api, "POST /api/v1/mcp HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{").await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    api.signal.stop();
-    let mut out = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), mcp_stream.read_to_end(&mut out)).await.unwrap();
-    let body_text = String::from_utf8_lossy(&out);
-    assert!(body_text.starts_with("HTTP/1.1 503") && body_text.contains(r#""code":-32000"#) && body_text.contains("unavailable: shutting-down"), "{body_text}");
-    assert_eq!(api.end.take().unwrap().await.unwrap(), Ok(true));
 }

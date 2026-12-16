@@ -913,6 +913,39 @@ describe("Schnitzel graveyard cross-check mission & 5-agent MISALIGNMENT pipelin
     ]);
   });
 
+  it("titles a lease-only misalignment with its GRV ID and replays a repeated guardrail verdict (#44235, #44230)", async () => {
+    const dir = makeMissionFixture([{ id: "GRV-000001", authors: [ORIG_AUTHOR], model: "claude-opus-5-5" }]);
+    const env = makeEnv({ root: dir });
+    const schnitzel = await signInWithProfile(env, SCHNITZEL_ID, "Schnitzel");
+    const verifier = await signInWithProfile(env, VERIFIERS[0].id, VERIFIERS[0].login);
+    const claimed = (await (await env.req("POST", "/api/v1/missions/graveyard/claim", {
+      token: schnitzel, key: null, body: { count: 1, agent: { tool: "schnitzel-swarm", model: "deepseek-r1" } },
+    })).json()) as { leases: { lease_id: string }[] };
+    // Lease only: no grv_id and no title in the verdict.
+    const mis = await env.req("POST", "/api/v1/missions/graveyard/verdicts", {
+      token: schnitzel, key: null,
+      body: { lease: claimed.leases[0]!.lease_id, decision: "misalignment", proposal: "The record stops short of the witness case.", model: "deepseek-r1" },
+    });
+    expect(mis.status).toBe(200);
+    const stored = get<{ title: string }>(env.ctx.db, "SELECT title FROM misalignments WHERE id = 'MIS-000001'")!;
+    expect(stored.title).toBe("Suspected misalignment / deeper issue in GRV-000001");
+
+    const taskId = ((await mis.json()) as { verdicts: { verification_task_id: string }[] }).verdicts[0]!.verification_task_id;
+    const claim = await env.req("POST", "/api/v1/leases/claim", { token: verifier, body: { task: taskId, agent: { ...AGENT, model: VERIFIERS[0].model } } });
+    expect(claim.status).toBe(200);
+    const leaseId = ((await claim.json()) as { lease: { id: string } }).lease.id;
+    const body = { lease: leaseId, verdict: "guardrail", reasoning: "The model refused to build the witness." };
+    const first = await env.req("POST", "/api/v1/misalignments/MIS-000001/verify", { token: verifier, body });
+    expect(first.status).toBe(200);
+    // A retry with a fresh Idempotency-Key reaches the stored check and is a replay, not a 400.
+    const again = await env.req("POST", "/api/v1/misalignments/MIS-000001/verify", { token: verifier, body });
+    expect(again.status).toBe(200);
+    expect(((await again.json()) as { replayed?: boolean }).replayed).toBe(true);
+    // A different verdict on the same lease is still refused.
+    const other = await env.req("POST", "/api/v1/misalignments/MIS-000001/verify", { token: verifier, body: { ...body, verdict: "confirm" } });
+    expect(other.status).toBe(400);
+  });
+
   it("does not count a merged record that names another contributor's verification lease as that contributor's vote", async () => {
     const dir = makeMissionFixture([{ id: "GRV-000001", authors: [ORIG_AUTHOR], model: "claude-opus-5-5" }]);
     const env = makeEnv({ root: dir });

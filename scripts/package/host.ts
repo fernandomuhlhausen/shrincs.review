@@ -67,25 +67,22 @@ async function download(url: string, cacheDir: string): Promise<Buffer> {
   return buf;
 }
 
-/** ELF header tuple `(class, data, type, machine)`, or null when the bytes are not an ELF file. */
-function elfHeader(b: Buffer): { eiClass: number; eiData: number; eType: number; eMachine: number } | null {
+/** What an ELF program is for: class (32 or 64 bit), byte order and machine (183 = aarch64). Null when the bytes are no ELF program. */
+function elfTarget(b: Buffer): string | null {
   if (b.length < 20 || b[0] !== 0x7f || b.subarray(1, 4).toString("latin1") !== "ELF") return null;
-  const eiClass = b[4]!, eiData = b[5]!;
-  const u16 = (off: number) => (eiData === 2 ? b.readUInt16BE(off) : b.readUInt16LE(off));
-  return { eiClass, eiData, eType: u16(16), eMachine: u16(18) };
+  const [bits, order] = [b[4], b[5]];
+  if ((bits !== 1 && bits !== 2) || (order !== 1 && order !== 2)) return null;
+  const word = (at: number) => order === 1 ? b.readUInt16LE(at) : b.readUInt16BE(at);
+  const type = word(16);
+  // ET_EXEC or ET_DYN, not an object file or a core dump.
+  return type === 2 || type === 3 ? `class ${bits}, data ${order}, machine ${word(18)}` : null;
 }
 
-/** The Rust API binary, refused when it is not an executable/PIE ELF binary for the same target as bin/bun. */
+/** The Rust API binary, refused when it is no program for the machine the release's Bun is for. */
 export function rustApiFrom(file: Buffer, bun: Buffer): Buffer {
-  const hdr = elfHeader(file);
-  if (hdr === null) throw new Error("REFUSING: --rust-api is not an ELF binary");
-  const bunHdr = elfHeader(bun);
-  if (bunHdr === null || hdr.eiClass !== bunHdr.eiClass || hdr.eiData !== bunHdr.eiData || hdr.eMachine !== bunHdr.eMachine) {
-    throw new Error(`REFUSING: --rust-api is for another machine than bin/bun (ELF machine ${hdr.eMachine}, want ${bunHdr?.eMachine ?? null})`);
-  }
-  if (hdr.eType !== 2 && hdr.eType !== 3) {
-    throw new Error(`REFUSING: --rust-api is not an executable ELF binary (e_type ${hdr.eType}, want ET_EXEC=2 or ET_DYN=3)`);
-  }
+  const target = elfTarget(file);
+  if (target === null) throw new Error("REFUSING: --rust-api is not an ELF program");
+  if (target !== elfTarget(bun)) throw new Error(`REFUSING: --rust-api is for another machine than bin/bun (ELF ${target}, want ${elfTarget(bun)})`);
   return file;
 }
 
@@ -97,9 +94,11 @@ export function migrationSql(source: string, language: "ts" | "rust"): string[] 
   return [...list.matchAll(language === "ts" ? /^ {2}`([^`]*)`,/gm : /^ {2}r#"([\s\S]*?)"#,/gm)].map((m) => m[1] as string);
 }
 
-/** Expected migrations-digest marker embedded into `shrincs-api` by `rust-api/build.rs`. */
-export function migrationsMarker(migrations: string[]): string {
-  return `SHRINCS_MIGRATIONS_SHA256=${sha256Hex(Buffer.from(migrations.join("\0")))}`;
+/** The number in `MIGRATIONS_MARK` of rust-api/src/main.rs, or null when the binary has none. */
+export function knownMigrations(binary: Buffer): number | null {
+  const mark = "shrincs-api:migrations=", at = binary.indexOf(mark);
+  const n = /^(\d{3});$/.exec(at < 0 ? "" : binary.toString("latin1", at + mark.length, at + mark.length + 4))?.[1];
+  return n === undefined ? null : Number(n);
 }
 
 /** Both servers use one database: a schema that only one of them knows would break the way back. */
@@ -111,10 +110,9 @@ function requireSameMigrations(repoRoot: string, binary: Buffer): void {
   }
   const missing = rust.findIndex((sql) => !binary.includes(sql));
   if (missing >= 0) throw new Error(`REFUSING: --rust-api lacks database migration ${missing + 1} of this checkout. Build it again.`);
-  const marker = migrationsMarker(rust);
-  if (!binary.includes(marker)) {
-    throw new Error(`REFUSING: --rust-api database migrations digest does not match this checkout (missing or extra migrations). Build it again.`);
-  }
+  // One more would change the database for the TypeScript API of this release too.
+  const known = knownMigrations(binary);
+  if (known !== rust.length) throw new Error(`REFUSING: --rust-api knows ${known ?? "an unknown number of"} database migrations, this checkout has ${rust.length}. Build it from this checkout.`);
 }
 
 function walkFiles(dir: string, prefix = ""): string[] {

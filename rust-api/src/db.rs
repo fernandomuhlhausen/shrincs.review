@@ -24,6 +24,8 @@ pub struct Db {
     pub suppressed: Cell<bool>,
     /// Set when somebody tried to write on a reader.
     write_wanted: Cell<bool>,
+    /// `after_commit`
+    later: RefCell<Vec<Box<dyn FnOnce()>>>,
 }
 
 impl Db {
@@ -31,7 +33,7 @@ impl Db {
     pub fn hold(source: &Shared) -> Db {
         Db {
             source: source.clone(), held: RefCell::new(Some(source.lock_arc())), turn: RefCell::default(), depth: Cell::new(0), reader: false, suppressed: Cell::new(false),
-            write_wanted: Cell::new(false),
+            write_wanted: Cell::new(false), later: RefCell::default(),
         }
     }
     /// The writer, for a request that has its turn.
@@ -158,13 +160,25 @@ impl Db {
             n => (format!("SAVEPOINT s{n}"), format!("RELEASE s{n}"), format!("ROLLBACK TO s{n}; RELEASE s{n}")),
         };
         self.batch(&begin)?;
+        let later = self.later.borrow().len();
         self.depth.set(depth + 1);
         let out = f().and_then(|v| self.batch(&commit).map(|()| v));
         self.depth.set(depth);
-        if out.is_err() && !self.with(Connection::is_autocommit) {
-            self.batch(&rollback)?;
+        if out.is_err() {
+            self.later.borrow_mut().truncate(later);
+            if !self.with(Connection::is_autocommit) {
+                self.batch(&rollback)?;
+            }
+        } else if depth == 0 {
+            let later = self.later.take();
+            later.into_iter().for_each(|f| f());
         }
         out
+    }
+    /// Runs `f` once what is written now is committed: at the end of the outermost transaction, or at once without one. Not after a
+    /// rollback. For state in memory that says what the database holds.
+    pub fn after_commit(&self, f: impl FnOnce() + 'static) {
+        if self.depth.get() == 0 { f() } else { self.later.borrow_mut().push(Box::new(f)) }
     }
 
     /// Runs `f`, which may hold transactions and fail after some of them, as one: the disk is waited for once. What `f` gives is not
@@ -422,7 +436,6 @@ pub fn open_reader(path: &Path) -> Res<Shared> {
 }
 
 pub fn migrate(db: &Db) -> Res {
-    std::hint::black_box(crate::migrations::MIGRATIONS_MARKER);
     db.batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")?;
     let version = match db.get::<i64>("SELECT version FROM schema_version", [])? {
         Some(v) => v,

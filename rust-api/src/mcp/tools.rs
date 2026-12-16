@@ -2,14 +2,15 @@
 //! Input is validated strictly against each tool's JSON schema (unknown properties rejected); output is JSON text,
 //! size-capped and paginated. Names, descriptions and schemas are in listing.json, written from the TypeScript lists.
 use super::{corpus::{Corpus, ENTRY_KINDS, Entry, Live, MAX_QUERY_TOKENS, Prepared, corpus, pin_of, question_tasks, target_of}, related_records::rank_related_records, views::{brief, full}};
+use crate::checker::loader::read_content;
 use crate::{
     bugreport::OBJECT_PROTOTYPE,
     checker::{
         envelope::{envelope, new_boundary}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web, lineage_tree, synthetic_task_lineage_tree},
         follow_ups::{check_follow_up_task_bounds, follow_up_policy, follow_up_task_bounds, normalise_text},
-        frontmatter::parse_front_matter_with_meta, ids::{is_url, node_type, type_of_id}, issues::{Issue, Level, err, flag},
+        frontmatter::parse_front_matter_marked, ids::{is_url, node_type, type_of_id}, issues::{Issue, Level, err, flag},
         knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::link_allowed, lint_content::lint_content, lint_quotes::lint_quotes, locus::strip_pin,
-        model::STRATA, pins::{build_pin_map, check_node_pin_citations}, plain_writing::check_plain_writing, pr::{BranchInfo, check_graveyard_task_required, check_record_task_binding, parse_branch}, schema::{node_kind_of, validate_record_with_nonfinite}, text::{locale_cmp, neutralize, tokens},
+        model::STRATA, pins::{build_pin_map, check_node_pin_citations}, plain_writing::check_plain_writing, pr::{BranchInfo, check_graveyard_task_required, check_record_task_binding, parse_branch}, schema::{node_kind_of, validate_marked_record}, text::{locale_cmp, neutralize, tokens},
         validate::{extract_mentioned_prior_ids, prefix_of_record_id, record_target_anchors, requires_guardrail_disclosure, requires_prior_work_citation, seq_of_record_id},
     },
     context::Ctx, implementers::{EntryFilter, entries_with, subject_view}, issue_map::{CallerFilterInput, SearchOpenTasksOptions, build_open_tasks_map, check_task_claimability, search_open_tasks}, js,
@@ -19,7 +20,7 @@ use crate::{
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::{cell::RefCell, cmp::Ordering, path::Path, sync::LazyLock};
+use std::{borrow::Cow, cell::RefCell, cmp::Ordering, path::Path, sync::LazyLock};
 
 /// Hard cap on one tool result's JSON text.
 pub const MAX_RESULT_BYTES: usize = 200_000;
@@ -163,6 +164,15 @@ fn page<T>(items: Vec<T>, a: &Object) -> Page<T> {
 
 fn by_newest(a: &Live, b: &Live) -> Ordering {
     locale_cmp(&b.created, &a.created).then_with(|| locale_cmp(&a.id, &b.id))
+}
+/// Newest first with same-day ties broken by the later ID, so a just-merged record is kept when a list is cut short.
+fn by_newest_latest_id(a: &Live, b: &Live) -> Ordering {
+    locale_cmp(&b.created, &a.created).then_with(|| locale_cmp(&b.id, &a.id))
+}
+/// True when `e` is indexed under `anchor` the way the gate's prior-work check indexes records: by its targets, its subject, or
+/// an about/refutes link. A record that only cites the anchor does not count.
+fn anchored_at(e: &Entry, anchor: &str) -> bool {
+    e.targets.iter().any(|t| t == anchor) || e.subject() == Some(anchor) || e.links().any(|l| target_of(l) == anchor && (l["type"] == "about" || l["type"] == "refutes"))
 }
 fn is_open_lead(state: Option<&str>) -> bool {
     matches!(state, Some("proposed" | "open" | "investigating"))
@@ -725,7 +735,7 @@ pub fn context_pack(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> 
     let incomplete = RefCell::new(query_truncated || matched_total > hits.len() || anchors.len() > 16);
     let section = |fits: &dyn Fn(&Live) -> bool, more: &dyn Fn(&Live) -> Value| {
         let mut l: Vec<&Live> = pool.values().filter(|e| fits(e)).collect();
-        l.sort_by(|x, y| near(y).cmp(&near(x)).then_with(|| by_newest(x, y)));
+        l.sort_by(|x, y| near(y).cmp(&near(x)).then_with(|| by_newest_latest_id(x, y)));
         let items: Vec<Value> = l.iter().take(n).map(|e| {
             let mut out = research_brief(ctx, &c, **e, boundary);
             // For a node-ID lookup, say how each source record links to that exact node (e.g. about, cites).
@@ -874,7 +884,7 @@ fn prior_work_issue(c: &Corpus, kind: &str, path: &str, data: &Value, body: &str
     for anchor in &anchors {
         for r in c.related(anchor) {
             let r_id = r.entry.id.as_str();
-            if r_id == id || !matches!(r.kind, "finding" | "graveyard" | "coverage") || (r.kind == "finding" && (r.state == Some("withdrawn") || c.is_withdrawn(&r))) {
+            if r_id == id || !matches!(r.kind, "finding" | "graveyard" | "coverage") || !anchored_at(&r, anchor) || (r.kind == "finding" && (r.state == Some("withdrawn") || c.is_withdrawn(&r))) {
                 continue;
             }
             if !lease.is_empty() && r.raw("lease").and_then(Value::as_str) == Some(lease) {
@@ -966,19 +976,19 @@ fn draft_branch_context(a: &Object) -> ToolResult<Option<BranchInfo>> {
 
 fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option<&BranchInfo>) -> Res<Vec<Issue>> {
     static RECORD_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Z]+-").unwrap());
-    let (data, body, nonfinite) = match parse_front_matter_with_meta(content, path) {
+    let (data, body, non_finite) = match parse_front_matter_marked(content, path) {
         Ok(parsed) => parsed,
         Err(message) => return Ok(vec![err(path, "frontmatter.malformed", js::slice(&message, 0, 300))]),
     };
     let empty = Object::new();
-    let mut issues = validate_record_with_nonfinite(kind, path, data.as_object().unwrap_or(&empty), &nonfinite);
+    let mut issues = validate_marked_record(kind, path, data.as_object().unwrap_or(&empty), &non_finite);
     let string = |k: &str| data.get(k).and_then(Value::as_str);
     let agent = data.get("agent").filter(|a| a.is_object());
     if kind != "withdrawal" && requires_guardrail_disclosure(agent, data.get("created")) && agent.is_some_and(|a| !a.get("guardrail_encountered").is_some_and(Value::is_boolean)) {
         issues.push(err(path, "agent.guardrail_encountered.required", "agent.guardrail_encountered (true | false) is required from protocol 0.3.5 / 2026-12-15"));
     }
     if kind == "finding" {
-        let created = data.get("created").filter(|c| !c.is_null()).map(|c| js::string_of(Some(c))).unwrap_or_default();
+        let created = data.get("created").filter(|c| !c.is_null()).map(|c| js::string_of(Some(c))).or_else(|| non_finite.field("created").map(js::number_text)).unwrap_or_default();
         issues.extend(check_plain_writing(path, &created, string("title").unwrap_or(""), &body));
     }
     issues.extend(lint_content(&body, path, &ctx.policy)?);
@@ -996,7 +1006,10 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
     let links = array("links");
     let refs = links.iter().map(|l| l.get("target")).chain(array("targets").iter().map(Some)).chain(array("pins").iter().map(|p| p.get("pin")));
     for r in refs.flatten().filter_map(Value::as_str).filter(|r| RECORD_ID.is_match(r) && !c.has(r) && !r.starts_with("LSE-")) {
-        issues.push(flag(path, "link.unknown-target", format!("{r} is not a merged record (it may be new in your PR)")));
+        issues.push(flag(path, "link.unknown-target", format!(
+            "{r} is not in the index of merged records (index built {}, content of {}; a record merged since then is not in it yet). Unless your PR adds {r} itself, the gate fails a reference to a record that is not on main (for example link.dangling or pin.unknown)",
+            c.built_at, c.last_updated(),
+        )));
     }
     issues.extend(check_draft_link_types(ctx, &c, path, kind, string("id").unwrap_or(""), links));
     if let Some(branch) = branch {
@@ -1053,7 +1066,7 @@ fn protocol_tool(ctx: &Ctx, a: &Object) -> ToolResult<Value> {
 
 /// AGENTS.md section between two lines (inclusive start, exclusive end).
 fn agents_section(ctx: &Ctx, start: &str, is_end: fn(&str) -> bool) -> String {
-    let file = std::fs::read(Path::new(&*ctx.repo_root).join("AGENTS.md")).unwrap_or_default();
+    let file = read_content(Path::new(&*ctx.repo_root), "AGENTS.md").unwrap_or_default();
     let file = js::from_utf8(&file);
     let mut lines = file.split('\n').skip_while(|l| !l.starts_with(start));
     let Some(first) = lines.next() else { return String::new() };
@@ -1238,10 +1251,13 @@ fn lineage_tree_tool(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value>
     }
     let nodes = |l: &[LineageTreeNode]| l.iter().map(|n| node(n, &title)).collect::<Vec<_>>();
     let r = &*tree.root;
-    Ok(json!({
-        "id": r.id, "record_kind": r.kind, "stratum": r.stratum, "state": r.state, "severity": r.severity, "amnesty_promoted_to": r.amnesty_promoted_to, "title": title(r),
-        "matching_topics": tree.matching_topics, "ancestors": nodes(&tree.ancestors), "descendants": nodes(&tree.descendants),
-    }))
+    let mut out = json!({ "id": r.id, "record_kind": r.kind, "stratum": r.stratum, "state": r.state, "severity": r.severity, "amnesty_promoted_to": r.amnesty_promoted_to });
+    if let Some(origin) = &r.misalignment_origin {
+        out["misalignment_origin"] = origin.clone();
+    }
+    Ok(with(out.as_object().cloned().unwrap_or_default(), json!({
+        "title": title(r), "matching_topics": tree.matching_topics, "ancestors": nodes(&tree.ancestors), "descendants": nodes(&tree.descendants),
+    })))
 }
 
 // ---------------------------------------------------------------- running one
@@ -1264,31 +1280,42 @@ fn check_task_claim(ctx: &Ctx, a: &Object, boundary: &str, caller: &ToolCaller) 
     check_task_claimability(ctx, id, &caller_filter(a, caller), Some(boundary))?.map_or_else(|| refuse(format!("task_id: no task {id}")), Ok)
 }
 
-/// Whether an authenticated MCP POST invokes one of the two tools that write to SQLite (`ask_question` or `report_bug`).
-/// Uses a targeted `serde::Deserialize` that skips all other fields without allocating a full `Value` tree.
-pub fn is_write_mcp_call(body: &[u8]) -> bool {
+/// Whether a call may write: `ask_question` and `report_bug` (server.rs).
+pub fn is_write_call(body: &[u8]) -> bool {
+    /// The rest is skipped without being kept.
     #[derive(serde::Deserialize)]
-    struct Head {
-        #[serde(default)]
-        method: Option<String>,
-        #[serde(default)]
-        params: Option<Params>,
+    struct Message<'a> {
+        #[serde(borrow, default)]
+        method: Cow<'a, str>,
+        #[serde(borrow)]
+        params: Option<Params<'a>>,
     }
     #[derive(serde::Deserialize)]
-    struct Params {
-        #[serde(default)]
-        name: Option<String>,
+    struct Params<'a> {
+        #[serde(borrow, default)]
+        name: Cow<'a, str>,
     }
+    // Larger than any limit on these requests: they are refused before they are read.
     if body.len() > 256 * 1024 {
         return false;
     }
-    let Ok(head) = serde_json::from_slice::<Head>(body) else { return false };
-    head.method.as_deref() == Some("tools/call") && matches!(head.params.and_then(|p| p.name).as_deref(), Some("ask_question" | "report_bug"))
+    let writes = |method: &str, name: &str| method == "tools/call" && matches!(name, "ask_question" | "report_bug");
+    match serde_json::from_slice::<Message>(body) {
+        Ok(m) => writes(&m.method, m.params.as_ref().map_or("", |p| &p.name)),
+        // Broken, or something that only JavaScript takes, such as a key given twice.
+        Err(_) => js::parse(&js::from_utf8(body)).is_some_and(|m| writes(m["method"].as_str().unwrap_or(""), m["params"]["name"].as_str().unwrap_or(""))),
+    }
 }
 
 pub fn to_text(v: &Value, advice: &str) -> ToolResult<String> {
     let text = js::stringify(v);
     if js::byte_len(&text) > MAX_RESULT_BYTES { Err(ToolError::TooLarge(format!("result larger than {MAX_RESULT_BYTES} bytes{advice}"))) } else { Ok(text) }
+}
+
+/// How to narrow an oversized result, naming only arguments the tool's own input schema accepts.
+fn narrow_hint(schema: &Value) -> String {
+    let hints: Vec<String> = ["depth", "max_nodes", "limit", "per_section", "body_max"].iter().filter(|k| schema["properties"].get(**k).is_some()).map(|k| format!("a smaller {k}")).collect();
+    if hints.is_empty() { "a narrower target".into() } else { hints.join(", ") }
 }
 
 /// Run a tool: validate input, run with one envelope boundary, serialise, cap.
@@ -1326,5 +1353,5 @@ pub fn call_tool(ctx: &Ctx, name: &str, args: Option<&Value>, caller: &ToolCalle
         "testing_guide" => testing_guide(ctx),
         _ => return refuse(format!("unknown tool {name}")),
     };
-    to_text(&out, "; narrow the request (smaller limit, per_section or body_max)")
+    to_text(&out, &format!("; narrow the request ({})", narrow_hint(&tool["inputSchema"])))
 }

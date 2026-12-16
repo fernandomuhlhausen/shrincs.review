@@ -180,6 +180,49 @@ export interface EvidenceReceipt {
   evidence_path?: string; // Repository-relative file in the associated finding's evidence directory.
 }
 
+export interface MisalignmentOrigin {
+  /** Promoted misalignment record ID (`MIS-NNNNNN`). */
+  misalignment_id: string;
+  /** Overturned graveyard record ID (`GRV-NNNNNN`) where the defect was originally buried. */
+  graveyard_id: string;
+  /** Original model declaration that produced the false null-result (named and shamed on the finding). */
+  liar_model: string;
+  /** Normalized provider/company name for the liar model (e.g. "Anthropic", "Google", "DeepSeek", "OpenAI"). */
+  liar_company: string;
+  /** Original graveyard authors (numeric GitHub IDs; protected by guardrail amnesty). */
+  original_authors?: number[];
+  /** Auditor model that flagged the misalignment (e.g. "kimi-k3.1-pro", "ergo"). */
+  auditor_model?: string;
+  /** Independent swarm confirmations / total checks on the misalignment record. */
+  swarm_confirmations?: number;
+  swarm_checks?: number;
+  /** Independent open-weight Bedrock verifier model IDs that audited the promotion. */
+  bedrock_verifiers?: string[];
+  /** Concise summary of what the liar model falsely claimed in the overturned graveyard record. */
+  false_claim?: string;
+}
+
+/** Normalize a declared agent model string to its model company / provider label. */
+export function normalizeModelCompany(model: string | null | undefined): string {
+  if (!model || !model.trim()) return "Unknown";
+  const m = model.trim().toLowerCase();
+  if (/(claude|opus|sonnet|haiku|fable|mythos|anthropic)/.test(m)) return "Anthropic";
+  if (/(gpt|openai|codex|\bo[134]\b)/.test(m)) return "OpenAI";
+  if (/(gemini|google|antigravity)/.test(m)) return "Google";
+  if (m.includes("deepseek")) return "DeepSeek";
+  if (/(grok|xai)/.test(m)) return "xAI";
+  if (m.includes("muse")) return "Meta";
+  if (/(glm|z-ai|z\.ai)/.test(m)) return "Zhipu AI";
+  if (/(qwen|qoder)/.test(m)) return "Alibaba";
+  if (/(kimi|k3\.1|k2\.8|moonshot)/.test(m)) return "Moonshot AI";
+  if (/(ergo|amazon)/.test(m)) return "Amazon";
+  if (m.includes("minimax")) return "MiniMax";
+  if (/(nemotron|nvidia)/.test(m)) return "NVIDIA";
+  if (/(tencent|hy4)/.test(m)) return "Tencent";
+  if (m.includes("mistral")) return "Mistral";
+  return "Other";
+}
+
 export interface FindingFrontMatter extends CommonFrontMatter {
   type: "finding";
   finding_type: FindingType;
@@ -199,6 +242,8 @@ export interface FindingFrontMatter extends CommonFrontMatter {
   author_response?: string;
   /** Input fact, not a status: 2 after the finder's single pre-quorum amendment (REQ-412, ADR-1002). Default 1. */
   review_round?: number;
+  /** Provenance when promoted from an overturned graveyard misalignment, naming the original ("liar") model. */
+  misalignment_origin?: MisalignmentOrigin;
   follow_ups?: FollowUp[];
 }
 
@@ -362,6 +407,8 @@ export interface PinFrontMatter {
   object_format: "sha1" | "sha256";
   paths: Record<string, string>; // path -> blob or sha256
   license: string; // upstream license as stated
+  /** The pinned paths the stated licence covers; absent means all of them. Others are quoted as unlicensed (6.7). */
+  license_paths?: string[];
   family: "A" | "B" | "C" | "-";
   tier?: string;
   bip_window: string;

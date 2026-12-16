@@ -2,7 +2,7 @@
 //! same files, same order.
 //! A symbolic link is followed only when its target exists within the checkout: content is written by contributors.
 //! Not ported: collecting issues instead of stopping, which only the command-line tools do. The record cache is `load_repo_after`.
-use super::{frontmatter::{parse_front_matter, parse_yaml}, model::{FindingBundle, GovernanceRoster, RecordFile, Records, RepoContent}, policy::{DEFAULT_STRATA_POLICY, Policy}, text::locale_cmp};
+use super::{frontmatter::{parse_front_matter, parse_yaml}, model::{FindingBundle, GovernanceRoster, RecordFile, Records, RepoContent}, policy::{DEFAULT_STRATA_POLICY, Policy}, text::locale_cmp, yaml};
 use crate::js;
 use rayon::prelude::*;
 use regex::Regex;
@@ -32,6 +32,20 @@ fn identity(p: &Path) -> Option<(u64, u64)> {
     std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
 }
 
+/// Reads `p` unless a symbolic link leads it out of `root`, the real path of the checkout. Then it does not exist, as for
+/// `diskCheckoutFor` of checker/src/loader.ts.
+fn read_within(root: &Path, p: &Path) -> std::io::Result<Vec<u8>> {
+    let real = p.canonicalize()?;
+    if real.starts_with(root) { std::fs::read(real) } else { Err(std::io::Error::from_raw_os_error(ENOENT)) }
+}
+const ENOENT: i32 = 2;
+
+/// A file of a checkout. Everything that reads content goes through here or through `Checkout`: contributors write it, and a link to
+/// a file of the host must not be followed.
+pub fn read_content(root: &Path, file: &str) -> std::io::Result<Vec<u8>> {
+    read_within(&root.canonicalize()?, &root.join(file))
+}
+
 impl<'a> Checkout<'a> {
     fn new(root: &'a Path) -> Checkout<'a> {
         Checkout { root, real: root.canonicalize().ok(), known: HashMap::new() }
@@ -47,11 +61,8 @@ impl<'a> Checkout<'a> {
         p.canonicalize().ok().filter(|real| self.real.as_ref().is_some_and(|root| real.starts_with(root)))
     }
     fn text(&self, p: &Path) -> Result<String, String> {
-        let real = p.canonicalize().map_err(|e| format!("{}: {e}", self.path(p)))?;
-        if !self.real.as_ref().is_some_and(|root| real.starts_with(root)) {
-            return Err(format!("{}: path escapes checkout root", self.path(p)));
-        }
-        std::fs::read(&real).map(|b| js::from_utf8(&b).into_owned()).map_err(|e| format!("{}: {e}", self.path(p)))
+        let read = match &self.real { Some(root) => read_within(root, p), None => Err(std::io::ErrorKind::NotFound.into()) };
+        read.map(|b| js::from_utf8(&b).into_owned()).map_err(|e| format!("{}: {e}", self.path(p)))
     }
     fn record(&self, p: &Path) -> Result<Arc<RecordFile>, String> {
         let path = self.path(p);
@@ -197,14 +208,19 @@ pub fn load_governance(root: &Path) -> Result<GovernanceRoster, String> {
 /// policy/*.yaml.
 pub fn load_policy(root: &Path) -> Result<Policy, String> {
     let (mut out, c) = (crate::util::Object::new(), Checkout::new(root));
+    // A limit of `.inf` would be null here and mean "not set". TypeScript takes it as a number; no policy has one.
+    let rules = |p: &Path| match yaml::parse_marked(&c.text(p)?)? {
+        (v, non_finite) if non_finite.is_empty() => Ok::<Value, String>(v),
+        _ => Err(format!("{}: .nan and .inf are not supported", c.path(p))),
+    };
     for (key, file) in [
         ("quorum", "quorum"), ("severity", "severity"), ("points", "points"), ("tiers", "tiers"), ("leases", "leases"), ("rates", "rates"), ("dispatch", "dispatch"),
         ("paths", "paths"), ("labels", "labels"), ("linkTypes", "link-types"), ("contentLint", "content-lint"), ("quotes", "quotes"), ("throughput", "throughput"),
     ] {
-        out.insert(key.into(), parse_yaml(&c.text(&root.join("policy").join(format!("{file}.yaml")))?)?);
+        out.insert(key.into(), rules(&root.join("policy").join(format!("{file}.yaml")))?);
     }
     let strata = root.join("policy/strata.yaml");
-    out.insert("strata".into(), if c.exists(&strata) { parse_yaml(&c.text(&strata)?)? } else { DEFAULT_STRATA_POLICY.clone() });
+    out.insert("strata".into(), if c.exists(&strata) { rules(&strata)? } else { DEFAULT_STRATA_POLICY.clone() });
     let policy = Policy(out.into());
     // TypeScript compiles these when it uses them. Here some could take all memory (PORTING.md, differences kept).
     let one = |path: &[&str]| policy.str(path).map(str::to_owned).into_iter();

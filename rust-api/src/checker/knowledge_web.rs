@@ -3,8 +3,8 @@
 //! Not ported: `validateKnowledgeWeb` (part 3), `rankGraveyardForReverification` (a command-line tool), `digestReadiness`
 //! (the API has no caller).
 use super::{
-    derive::{DeriveContext, FindingOutcome, NodeAssessment, default_context, derive_all, is_amnesty_promoted_graveyard}, envelope::envelope, follow_ups::{DerivedLead, derive_follow_ups},
-    locus::{LocusInput, NodeMeta, Strata, classify_sublayer, list, normalize_explicit_stratum, strip_pin}, model::{RecordFile, RepoContent, SEVERITIES, STRATA, Stratum},
+    derive::{DeriveContext, FindingOutcome, NodeAssessment, default_context, derive_all, is_amnesty_promoted_graveyard, is_finding_id}, envelope::envelope, follow_ups::{DerivedLead, derive_follow_ups},
+    locus::{LocusInput, NodeMeta, Strata, classify_sublayer, list, normalize_explicit_stratum, strip_pin}, model::{RecordFile, RepoContent, normalize_model_company, SEVERITIES, STRATA, Stratum},
     pins::{IndexedPin, build_pin_map, check_node_pin_citations}, policy::{DEFAULT_STRATA_POLICY, Policy},
     research_evidence::{GraveyardEvidence, ResearchEvidence, finding_evidence}, text::{ascii_runs, has_word, locale_cmp, neutralize, tokens},
 };
@@ -81,6 +81,9 @@ pub struct LiveRecordFact {
     pub state: String,
     pub severity: Option<String>,
     pub amnesty_promoted_to: Option<String>,
+    /// Where a finding comes from when it overturned a null result: the record and the model that was wrong (`MisalignmentOrigin`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub misalignment_origin: Option<Value>,
     pub reproduction: Option<String>,
     pub parent_task: Option<String>,
     pub pin_hint: Option<String>,
@@ -178,6 +181,9 @@ pub struct StratumCounts {
     pub findings: i64,
     pub findings_accepted: i64,
     pub findings_in_review: i64,
+    pub misalignment_findings: i64,
+    /// Company of the model that was wrong to count.
+    pub misalignment_liar_companies: Object,
     pub graveyard_active_holds: i64,
     pub graveyard_upgraded_amnesty: i64,
     pub topics: i64,
@@ -504,7 +510,7 @@ fn fact(r: &RecordFile, kind: &str, stratum: Stratum, sublayer: &str) -> LiveRec
     let field = |k: &str| r.str(k).unwrap_or("").to_owned();
     LiveRecordFact {
         id: field("id"), kind: kind.to_owned(), path: None, finding_type: None, stratum, sublayer: sublayer.to_owned(), sha256: String::new(), state: String::new(), severity: None,
-        amnesty_promoted_to: None, reproduction: None, parent_task: None, pin_hint: None, pin_paths: None, pinned: None, baseline: None, targets: vec![], title: field("title"), summary: field("summary"),
+        amnesty_promoted_to: None, misalignment_origin: None, reproduction: None, parent_task: None, pin_hint: None, pin_paths: None, pinned: None, baseline: None, targets: vec![], title: field("title"), summary: field("summary"),
         assumptions: None, boundary_tested: None, boundary_truncated_fields: None, evidence_summary: None, authors: r.authors(), created: field("created"),
     }
 }
@@ -863,6 +869,20 @@ pub fn build_knowledge_atlas(repo: &RepoContent, opts: BuildAtlasOptions) -> Res
         b.add_edge(parent.unwrap_or(""), t.id(), "parent-task");
     }
 
+    // Index overturned graveyard records by promoted_to_finding so findings without explicit frontmatter still inherit the
+    // provenance of the model that was wrong.
+    let mut promoted: HashMap<&str, Value> = HashMap::new();
+    for g in repo.graveyard.iter().filter(|g| is_finding_id(g.str("promoted_to_finding").unwrap_or(""))) {
+        promoted.entry(g.str("promoted_to_finding").unwrap_or("")).or_insert_with(|| {
+            let model = g.data.pointer("/agent/model").and_then(Value::as_str).unwrap_or("unknown");
+            let mut v = json!({ "misalignment_id": "MIS-000000", "graveyard_id": g.id(), "liar_model": model, "liar_company": normalize_model_company(model) });
+            if let Some(authors) = g.get("authors").filter(|a| a.is_array()) {
+                v["original_authors"] = authors.clone();
+            }
+            v
+        });
+    }
+
     // 4. Classify findings (plus bundled reviews & decisions)
     for bundle in &repo.findings {
         let (f, id) = (&bundle.finding, bundle.finding.id());
@@ -872,14 +892,16 @@ pub fn build_knowledge_atlas(repo: &RepoContent, opts: BuildAtlasOptions) -> Res
         let o = outcome_by_id.get(id);
         let assumptions: Vec<String> = list(f, "assumptions").iter().filter_map(Value::as_str).filter(|x| !js::trim(x).is_empty()).take(2).map(str::to_owned).collect();
         let evidence = finding_evidence(bundle, o.copied());
+        let origin = f.get("misalignment_origin").filter(|m| !m.is_null()).or(promoted.get(id)).filter(|m| js::truthy(Some(m)));
         b.put(LiveRecordFact {
             path: Some(f.path.clone()), finding_type: finding_type.filter(|t| !t.is_empty()).map(str::to_owned), sha256: b.sha_of(f),
             state: o.map_or(if bundle.withdrawal.is_some() { "withdrawn" } else { "in-review" }, |o| &o.state).to_owned(),
             severity: o.and_then(|o| o.verified_severity.as_deref()).or(f.str("claimed_severity")).map(str::to_owned),
-            reproduction: evidence.reproduction.map(str::to_owned), evidence_summary: Some(evidence), pinned: Some(f.clone()), baseline: f.str("baseline").map(str::to_owned), parent_task: parent_task.clone(), pin_hint: format_pin_hint(list(f, "pins")),
+            misalignment_origin: origin.cloned(), reproduction: evidence.reproduction.map(str::to_owned), evidence_summary: Some(evidence), pinned: Some(f.clone()), baseline: f.str("baseline").map(str::to_owned), parent_task: parent_task.clone(), pin_hint: format_pin_hint(list(f, "pins")),
             pin_paths: extract_pin_paths(list(f, "pins")), targets, assumptions: Some(assumptions).filter(|a| !a.is_empty()), ..fact(f, "finding", stratum, sublayer)
         });
         b.add_edge(parent_task.as_deref().unwrap_or(""), id, "spawned-finding");
+        b.add_edge(origin.and_then(|m| m.get("graveyard_id")?.as_str()).unwrap_or(""), id, "overturned-graveyard");
         b.add_edge(id, o.and_then(|o| o.duplicate_of.as_deref()).unwrap_or(""), "duplicate-of");
         for r in &bundle.reviews {
             let subject = first_filled([r.str("subject")]).unwrap_or(id);
@@ -948,7 +970,7 @@ pub fn build_knowledge_atlas(repo: &RepoContent, opts: BuildAtlasOptions) -> Res
         let stratum = b.stratum_of(LocusInput { targets: &f.targets, subject: Some(&f.source), ..Default::default() });
         b.put(LiveRecordFact {
             id: f.id.clone(), kind: "follow-up".into(), path: None, finding_type: None, stratum, sublayer: classify_sublayer(stratum, Some(&f.id), &f.targets, &[]).into(),
-            sha256: sha256(format!("{}|{}|{}|{}", f.id, f.title, f.question, f.state)), state: f.state.clone(), severity: f.severity_guess.clone(), amnesty_promoted_to: None,
+            sha256: sha256(format!("{}|{}|{}|{}", f.id, f.title, f.question, f.state)), state: f.state.clone(), severity: f.severity_guess.clone(), amnesty_promoted_to: None, misalignment_origin: None,
             reproduction: None, parent_task: None, pin_hint: None, pin_paths: None, pinned: None, baseline: None, targets: f.targets.clone(), title: f.title.clone(), summary: f.question.clone(), assumptions: None,
             boundary_tested: None, boundary_truncated_fields: None, evidence_summary: None, authors: f.credited.clone(), created: f.created.clone(),
         });
@@ -1051,6 +1073,12 @@ pub fn build_knowledge_atlas(repo: &RepoContent, opts: BuildAtlasOptions) -> Res
                 "task" => c.tasks += 1,
                 "finding" => {
                     c.findings += 1;
+                    if let Some(origin) = &r.misalignment_origin {
+                        c.misalignment_findings += 1;
+                        let company = first_filled([origin.get("liar_company").and_then(Value::as_str)]).unwrap_or("Unknown");
+                        let n = c.misalignment_liar_companies.get(company).and_then(Value::as_i64).unwrap_or(0);
+                        c.misalignment_liar_companies.insert(company.to_owned(), (n + 1).into());
+                    }
                     if r.state == "accepted" {
                         c.findings_accepted += 1;
                         count_severity(&mut c.severities_accepted, r);

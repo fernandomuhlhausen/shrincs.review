@@ -1,5 +1,6 @@
 // MCP server (ADR 0029): handshake, tools, limits, envelopes, private-field scan, rate limit, bad requests.
-import { existsSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { isEnvelope } from "@shrincs/checker";
@@ -7,7 +8,7 @@ import { Effect } from "effect";
 import { decisionRec, reviewRec } from "../../checker/test/fixtures.ts";
 import { all, run } from "../src/db.ts";
 import { corpus } from "../src/mcp/corpus.ts";
-import { TOOLS } from "../src/mcp/tools.ts";
+import { TOOLS, narrowHint } from "../src/mcp/tools.ts";
 import { mcpChecks } from "../../scripts/smoke/checks.ts";
 import { SmokeRuntime } from "../../scripts/smoke/runtime.ts";
 import { FIXTURE, POLICY, REAL_ROOT, makeEnv, type TestEnv } from "./helpers.ts";
@@ -618,6 +619,53 @@ describe("MCP serves public data only", () => {
       issues: { level: string; rule: string }[];
     };
     expect(rSameDayCross.issues.filter((i) => i.rule === "prior-work.citation-required")).toEqual([]);
+  });
+
+  it("validate_draft counts prior work only where the gate indexes it: targets, subject, about or refutes, not cites (#43203)", async () => {
+    const grv = (id: string, created: string, lease: string, subject: string, links: string[]) => [
+      "---", `id: ${id}`, "type: graveyard", "title: Prior work index check", "summary: Checked a boundary.", "authors: [9001]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.7\", guardrail_encountered: false }",
+      `created: "${created}"`, `updated: "${created}"`, "baseline: R0", "license: MIT", `lease: ${lease}`, "kind: null-result",
+      `subject: ${subject}`, "reason_code: claim-survived", "what_was_tried: Tested the boundary inputs.", "where_it_broke: All tested inputs held.",
+      "links:", ...links, "---", "Invariant held.",
+    ].join("\n");
+    const root = mkdtempSync(join(tmpdir(), "mcp-prior-index-"));
+    try {
+      cpSync(FIXTURE, root, { recursive: true });
+      mkdirSync(join(root, "graveyard"), { recursive: true });
+      // An older record that only cites SPC-lonely: the gate does not index it under SPC-lonely.
+      writeFileSync(join(root, "graveyard", "GRV-000500.md"), grv("GRV-000500", "2026-12-02", "LSE-000500", "SPC-other",
+        ["  - type: about", "    target: SPC-other", "  - type: cites", "    target: SPC-lonely"]));
+      const env = makeEnv({ root });
+      const draft = (id: string, subject: string) => grv(id, "2026-12-15", "LSE-000099", subject, ["  - type: about", `    target: ${subject}`]);
+      const lonely = (await call(env, "validate_draft", { path: "graveyard/GRV-099905.md", content: draft("GRV-099905", "SPC-lonely") })).data as { issues: { rule: string }[] };
+      expect(lonely.issues.filter((i) => i.rule === "prior-work.citation-required")).toEqual([]);
+      // The same record is prior work on SPC-other, where it is anchored by its subject.
+      const other = (await call(env, "validate_draft", { path: "graveyard/GRV-099906.md", content: draft("GRV-099906", "SPC-other") })).data as { issues: { rule: string; level: string; message: string }[] };
+      expect(other.issues.find((i) => i.rule === "prior-work.citation-required")).toMatchObject({ level: "error", message: expect.stringContaining("GRV-000500") });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("validate_draft names the index revision for an unknown link target and how the gate treats it (#48214, #37082)", async () => {
+    const env = makeEnv({ root: FIXTURE });
+    const content = [
+      "---", "id: CON-unknown-target", "type: concept", "title: Unknown target", "summary: Links a record that is not merged.", "authors: [9001]",
+      "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.9\", guardrail_encountered: false }",
+      'created: "2026-12-15"', 'updated: "2026-12-15"', "license: MIT", "links:", "  - type: related", "    target: CON-not-merged-yet", "---", "Body.",
+    ].join("\n");
+    const r = (await call(env, "validate_draft", { path: "graph/concepts/CON-unknown-target.md", content })).data as { issues: { rule: string; level: string; message: string }[] };
+    const flag = r.issues.find((i) => i.rule === "link.unknown-target");
+    expect(flag?.level).toBe("flag");
+    expect(flag?.message).toMatch(/index built \S+, content of \S+/);
+    expect(flag?.message).toContain("the gate fails a reference to a record that is not on main");
+  });
+
+  it("the oversize hint names only arguments the tool accepts (#47481)", () => {
+    expect(narrowHint("lineage_tree")).toBe("a smaller depth");
+    expect(narrowHint("graph_neighbors")).toBe("a smaller depth, a smaller max_nodes");
+    expect(narrowHint("context_pack")).not.toContain("depth");
   });
 
   it("topic_synthesis returns graceful uncovered response on valid uncovered targets instead of -32602 (#37199)", async () => {

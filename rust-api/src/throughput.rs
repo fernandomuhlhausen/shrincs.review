@@ -8,9 +8,9 @@
 //! productive contributor is never bottlenecked below either their manual grant or their earned velocity.
 use crate::{
     audit::{AuditInput, append_audit}, checker::throughput::{THROUGHPUT_KEYS, ThroughputLimits, resolve_throughput, throughput_grant}, context::Ctx,
-    controls::get_control, js, people::{PersonRow, effective_tier, limits_key, on_probation}, util::{HOUR, Object, Res, iso, parse_object, tier_rank},
+    controls::get_control, db::params_from_iter, js, people::{PersonRow, effective_tier, limits_key, on_probation}, util::{HOUR, Object, Res, iso, parse_object, tier_rank},
 };
-use rusqlite::params;
+use rusqlite::types::Value as Sql;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -99,48 +99,28 @@ type PrCounts = (i64, i64, i64, i64, i64, i64);
 
 /// Counts of everyone's PRs and leases (`person` None) or of one person's. ?1 is the start of the window, ?2 now.
 fn read_activity(ctx: &Ctx, person: Option<i64>) -> Res<HashMap<i64, EarnedActivity>> {
-    const PRS_ALL: &str = "SELECT author,
-          COALESCE(SUM(CASE WHEN state = 'open' AND failing_since IS NULL THEN 1 ELSE 0 END), 0),
-          COALESCE(SUM(CASE WHEN state = 'open' AND failing_since IS NOT NULL THEN 1 ELSE 0 END), 0),
-          COALESCE(SUM(CASE WHEN state = 'merged' THEN 1 ELSE 0 END), 0),
-          COALESCE(SUM(CASE WHEN state = 'merged' AND updated_at >= ?1 THEN 1 ELSE 0 END), 0),
-          COALESCE(SUM(CASE WHEN state = 'closed' AND updated_at >= ?1 THEN 1 ELSE 0 END), 0)
-        FROM prs GROUP BY author";
-    const PRS_ONE: &str = "SELECT author,
-          COALESCE(SUM(CASE WHEN state = 'open' AND failing_since IS NULL THEN 1 ELSE 0 END), 0),
-          COALESCE(SUM(CASE WHEN state = 'open' AND failing_since IS NOT NULL THEN 1 ELSE 0 END), 0),
-          COALESCE(SUM(CASE WHEN state = 'merged' THEN 1 ELSE 0 END), 0),
-          COALESCE(SUM(CASE WHEN state = 'merged' AND updated_at >= ?1 THEN 1 ELSE 0 END), 0),
-          COALESCE(SUM(CASE WHEN state = 'closed' AND updated_at >= ?1 THEN 1 ELSE 0 END), 0)
-        FROM prs WHERE author = ?2 GROUP BY author";
     let now = ctx.now();
     let window = ctx.policy.number(&["throughput", "auto_climb", "high_clip", "window_hours"], 24.0).max(1.0);
     let (since, now_iso) = (iso(now - (window * HOUR as f64) as i64), iso(now));
+    // One text for everyone and one for a person, whoever it is: each text is prepared once and kept.
+    let one = |condition: &'static str| if person.is_some() { condition } else { "" };
+    let person = || person.map(Sql::Integer);
+    let prs = ctx.db.all::<PrCounts>(&format!(
+        "SELECT author,
+          COALESCE(SUM(CASE WHEN state = 'open' AND failing_since IS NULL THEN 1 ELSE 0 END), 0),
+          COALESCE(SUM(CASE WHEN state = 'open' AND failing_since IS NOT NULL THEN 1 ELSE 0 END), 0),
+          COALESCE(SUM(CASE WHEN state = 'merged' THEN 1 ELSE 0 END), 0),
+          COALESCE(SUM(CASE WHEN state = 'merged' AND updated_at >= ?1 THEN 1 ELSE 0 END), 0),
+          COALESCE(SUM(CASE WHEN state = 'closed' AND updated_at >= ?1 THEN 1 ELSE 0 END), 0)
+        FROM prs WHERE 1{} GROUP BY author", one(" AND author = ?2")), params_from_iter([since.clone().into()].into_iter().chain(person())))?;
     // A lease's state is set by its holder, so a fulfilled lease is velocity only when a PR the holder authored is
     // tied to it (the PR's own lease, or a submission on the lease) and is still open or merged. PRs closed unmerged,
     // and submissions naming PR numbers the gate never recorded, do not count.
-    let leases_all = format!(
+    let leases = ctx.db.all::<(i64, i64, i64)>(&format!(
         "SELECT l.holder,
           COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ?1 AND {LEASE_HAS_HOLDER_PR_SQL} THEN 1 ELSE 0 END), 0),
           COALESCE(SUM(CASE WHEN l.state = 'active' AND l.expires_at > ?2 AND l.hard_deadline > ?2 THEN 1 ELSE 0 END), 0)
-        FROM leases l WHERE l.state IN ('active', 'fulfilled') GROUP BY l.holder"
-    );
-    let leases_one = format!(
-        "SELECT l.holder,
-          COALESCE(SUM(CASE WHEN l.state = 'fulfilled' AND l.ended_at >= ?1 AND {LEASE_HAS_HOLDER_PR_SQL} THEN 1 ELSE 0 END), 0),
-          COALESCE(SUM(CASE WHEN l.state = 'active' AND l.expires_at > ?2 AND l.hard_deadline > ?2 THEN 1 ELSE 0 END), 0)
-        FROM leases l WHERE l.state IN ('active', 'fulfilled') AND l.holder = ?3 GROUP BY l.holder"
-    );
-    let (prs, leases) = match person {
-        None => (
-            ctx.db.all::<PrCounts>(PRS_ALL, [&since])?,
-            ctx.db.all::<(i64, i64, i64)>(&leases_all, params![since, now_iso])?,
-        ),
-        Some(p) => (
-            ctx.db.all::<PrCounts>(PRS_ONE, params![since, p])?,
-            ctx.db.all::<(i64, i64, i64)>(&leases_one, params![since, now_iso, p])?,
-        ),
-    };
+        FROM leases l WHERE l.state IN ('active', 'fulfilled'){} GROUP BY l.holder", one(" AND l.holder = ?3")), params_from_iter([since.into(), now_iso.into()].into_iter().chain(person())))?;
     let mut out: HashMap<i64, EarnedActivity> = prs.into_iter().map(|(author, open_clean, open_failing, merged_total, merged_window, closed_window)| {
         (author, EarnedActivity { open_clean, open_failing, merged_total, merged_window, closed_window, ..Default::default() })
     }).collect();
@@ -182,7 +162,8 @@ fn audit_once(ctx: &Ctx, op: &'static str, id: i64, p: &ThroughputProfile, data:
             return Ok(());
         }
         let apply = op == "throughput.apply";
-        let by = data.get("by").filter(|b| !b.is_null()).map(|b| js::string_of(Some(b))).unwrap_or_else(|| "maintainer".into());
+        // `String(data.by ?? "maintainer")`
+        let by = data.get("by").filter(|b| !b.is_null()).map_or("maintainer".into(), |b| js::string_of(Some(b)));
         let mut payload = json!({ "profile": p.name, "expires": p.expires, "source": p.source });
         payload.as_object_mut().unwrap().extend(data.clone());
         append_audit(ctx, AuditInput {

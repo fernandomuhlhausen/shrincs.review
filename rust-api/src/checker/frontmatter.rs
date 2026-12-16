@@ -1,6 +1,6 @@
 //! Front matter and YAML. Mirrors checker/src/frontmatter.ts.
 //! `yaml` replaces both parsers of the TypeScript: Bun's, and the `yaml` package where Bun's is too lenient.
-use super::yaml;
+use super::yaml::{self, NonFinite};
 use serde_json::Value;
 
 /// `FORBIDDEN_CHARS`: control, invisible and bidirectional characters.
@@ -15,8 +15,13 @@ pub fn parse_yaml(text: &str) -> Result<Value, String> {
     yaml::parse(text)
 }
 
-/// The front matter, body, and non-finite numeric scalar paths of a record. Error texts name `path`.
-pub fn parse_front_matter_with_meta(text: &str, path: &str) -> Result<(Value, String, std::collections::HashMap<String, yaml::NonFinite>), String> {
+/// The front matter and the body of a record. Error texts name `path`.
+pub fn parse_front_matter(text: &str, path: &str) -> Result<(Value, String), String> {
+    parse_front_matter_marked(text, path).map(|(data, body, _)| (data, body))
+}
+
+/// `parse_front_matter` for a draft that is to be checked: also the `.nan` and `.inf` in it, which the data holds as null.
+pub fn parse_front_matter_marked(text: &str, path: &str) -> Result<(Value, String, NonFinite), String> {
     let normal;
     let text = if text.contains('\r') {
         normal = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -30,15 +35,10 @@ pub fn parse_front_matter_with_meta(text: &str, path: &str) -> Result<(Value, St
         return Err(format!("{path}: control or bidirectional characters in front matter"));
     }
     // With its line end, so that a block scalar on the last line keeps its final newline as in Bun's parser.
-    let (data, nonfinite) = yaml::parse_with_nonfinite(&rest[..=end]).map_err(|e| format!("{path}: invalid YAML: {e}"))?;
+    let (data, non_finite) = yaml::parse_marked(&rest[..=end]).map_err(|e| format!("{path}: invalid YAML: {e}"))?;
     if !data.is_object() {
         return Err(format!("{path}: front matter is not a mapping"));
     }
     let body = rest[end + 1..].find('\n').map(|i| rest[end + 1 + i + 1..].to_owned()).unwrap_or_default();
-    Ok((data, body, nonfinite))
-}
-
-/// The front matter and the body of a record. Error texts name `path`.
-pub fn parse_front_matter(text: &str, path: &str) -> Result<(Value, String), String> {
-    parse_front_matter_with_meta(text, path).map(|(data, body, _)| (data, body))
+    Ok((data, body, non_finite))
 }

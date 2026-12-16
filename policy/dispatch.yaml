@@ -113,8 +113,9 @@ replenish:
     - "src/qt/"
     - "src/gui/"
     - "src/wallet/"
-  # Mission-aligned supply quotas across the 4 strata (65% Spec & Consensus, 25% Core Node P2P/Propagation/Resource,
-  # 10% Core Libraries & Ecosystem) so high-pin-count auxiliary crates never starve Core Bitcoin upgrade work.
+  # Mission-aligned supply quotas across the 4 strata (72% Spec & Consensus: 50 core-protocol + 22 core-consensus;
+  # 18% Core Node & Wallet; 10% Core Libraries & External Ecosystem) so high-pin-count auxiliary crates never starve
+  # Core Bitcoin upgrade work.
   stratum_weights:
     core-protocol: 50
     core-consensus: 22

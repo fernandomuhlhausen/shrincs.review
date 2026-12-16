@@ -3,10 +3,11 @@
 //! `Protocol` and `Server`, and the zod schemas of the requests with their error texts.
 //! Two tools write, both only with a bearer token: report_bug and ask_question (ADR 0041).
 use super::{corpus::corpus, tools::{LISTING, MAX_RESULT_BYTES, ToolCaller, ToolError, ToolResult, call_tool, context_pack, to_text, validate_args}};
+use crate::checker::loader::read_content;
 use crate::{
     app::contributor_mutation, bugreport::{file_bug, preview_bug},
     checker::{ask::{QUESTION_EXAMPLE, QUESTION_SHAPES, question_rewrite_rules}, envelope::new_boundary},
-    context::Ctx, http_boundary::{Reply, TaskRequest}, js, questions::{ask_question, how_to_ask, queue_view}, snapshot::protocol_info, throughput::is_schnitzel,
+    context::Ctx, http_boundary::{Reply, TaskRequest, log_failure}, js, questions::{ask_question, how_to_ask, queue_view}, snapshot::protocol_info, throughput::is_schnitzel,
     util::{ApiError, Category, Error, Object, Res},
 };
 use regex::Regex;
@@ -62,7 +63,7 @@ impl From<Error> for Stop {
         match e {
             Error::NotPorted(what) => Stop::NotPorted(what),
             e => {
-                eprintln!("mcp: {e:?}");
+                if let Error::Internal(text) = &e { log_failure("mcp", text) }
                 RpcError::internal().into()
             }
         }
@@ -94,7 +95,7 @@ fn resource_read(ctx: &Ctx, uri: &str) -> Answer<Value> {
     let (mime, text) = match uri {
         "shrincs://protocol" => ("text/plain", protocol_info(ctx, "latest")?.ok_or_else(|| RpcError::params("protocol unavailable"))?.text),
         "shrincs://agents-md" => {
-            let file = std::fs::read(Path::new(&*ctx.repo_root).join("AGENTS.md")).unwrap_or_default();
+            let file = read_content(Path::new(&*ctx.repo_root), "AGENTS.md").unwrap_or_default();
             ("text/markdown", js::from_utf8(&file).into_owned())
         }
         "shrincs://baseline/current" => ("application/json", tool("baseline", json!({}))?),

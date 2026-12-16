@@ -52,9 +52,11 @@ sudo systemctl daemon-reload && sudo systemctl restart shrincs-api
    `infra/host/README.md` within the first hour.
 
 ## Good to know
-- **A new release starts on TypeScript,** also if it carries the Rust API. Run `rust` again.
+- **A new release starts on TypeScript,** also if it carries the Rust API. Run `rust` again. The same holds for a release that was
+  packed again under the same version with another Rust binary or `start.sh`. The journal then says
+  `is not installed as it was chosen: starting TypeScript`.
 - **After a rollback to an older release, run `shrincs-server typescript`.** The old choice does nothing there, but it
-  counts again if the release it was made for comes back.
+  counts again if the same release comes back with the same files.
 - A reboot keeps the choice. During a trial it ends on TypeScript.
 - `shrincs-admin`, snapshots and exports work the same beside either server.
 - Never start the two servers side by side on one database.

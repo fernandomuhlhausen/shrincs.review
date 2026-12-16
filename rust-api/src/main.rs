@@ -2,7 +2,7 @@
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use shrincs_api::{api_config::load_api_config, server::{BLOCKING_THREADS, Parts, print, serve}};
+use shrincs_api::{api_config::load_api_config, migrations::MIGRATIONS, server::{BLOCKING_THREADS, Parts, print, serve}};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// The first SIGTERM or SIGINT. Later ones are handled too, so that they do not end the process in the middle of the shutdown.
@@ -24,7 +24,18 @@ fn signals() -> impl Future<Output = &'static str> + Send + 'static {
     async { name.await.unwrap_or("SIGTERM") }
 }
 
+/// How many database migrations this binary knows. The packager (scripts/package/host.ts) reads it from the file: a migration that the
+/// release does not have would change the database for the TypeScript API too, and there would be no way back.
+static MIGRATIONS_MARK: [u8; 27] = {
+    let (mut mark, n) = (*b"shrincs-api:migrations=000;", MIGRATIONS.len());
+    assert!(n < 1000);
+    (mark[23], mark[24], mark[25]) = (b'0' + (n / 100) as u8, b'0' + (n / 10 % 10) as u8, b'0' + (n % 10) as u8);
+    mark
+};
+
 fn main() {
+    // So that the linker keeps it.
+    std::hint::black_box(&MIGRATIONS_MARK);
     // Deeply nested JSON needs more stack than the default.
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).max_blocking_threads(BLOCKING_THREADS).build().expect("runtime");
     let out = runtime.block_on(async {

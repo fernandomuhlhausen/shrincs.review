@@ -40,11 +40,39 @@ function attributionTemplate(text: string): "A" | "B" | undefined {
   return undefined;
 }
 
+/**
+ * The upstream paths a Template A attribution names: the backticked path after the commit and the permalink's
+ * `/blob/<commit>/<path>`. Both are returned so that a quote naming two different files is judged by both.
+ */
+export function quotedPaths(attr: string): string[] {
+  const out = new Set<string>();
+  const ticks = [...attr.matchAll(/`([^`]+)`/g)].map((m) => m[1] ?? "");
+  // Template A: `owner/repo`, `commit`, `path`, `lines`.
+  if (ticks.length >= 3 && /^[0-9a-f]{7,64}$/.test(ticks[1] ?? "") && ticks[2]) out.add(ticks[2].trim());
+  for (const m of attr.matchAll(/\/blob\/[0-9a-f]{7,64}\/([^\s#?<>)\]]+)/g)) {
+    const raw = (m[1] ?? "").replace(/[.,;:]+$/, "");
+    try {
+      out.add(decodeURIComponent(raw));
+    } catch {
+      out.add(raw);
+    }
+  }
+  return [...out].filter((p) => p.length > 0);
+}
+
 function resolveLicense(attr: string, template: "A" | "B", pins: PinFrontMatter[]): { license: string; pin?: string } {
   if (template === "B") return { license: "CC-BY-4.0" };
   const sha = /\b([0-9a-f]{7,64})\b/.exec(attr.replace(/`/g, " "))?.[1];
-  const pin = sha ? pins.find((p) => typeof p.commit === "string" && p.commit.startsWith(sha)) : undefined;
-  if (pin) return { license: String(pin.license), pin: pin.id };
+  const matches = sha ? pins.filter((p) => typeof p.commit === "string" && p.commit.startsWith(sha)) : [];
+  if (matches.length > 0) {
+    // Several pins can share a commit (one per file group): judge the quote by the pin that lists the quoted file.
+    // A pin with license_paths licenses only those files; any other file, or a quote that names none, is unlicensed.
+    const files = quotedPaths(attr);
+    const lists = (p: PinFrontMatter) => files.length > 0 && files.every((f) => f in (p.paths ?? {}));
+    const pin = matches.find(lists) ?? matches[0]!;
+    const covered = pin.license_paths === undefined || (files.length > 0 && files.every((f) => pin.license_paths!.includes(f)));
+    return { license: covered ? String(pin.license) : "none", pin: pin.id };
+  }
   const stated = statedLicense(attr);
   if (!stated || /no license/i.test(stated)) return { license: "none" };
   return { license: stated };
@@ -54,15 +82,17 @@ const STATED_PREFIX = /Licensed as stated in that document:/gi;
 const STATED_MAX = 512;
 
 /**
- * Same result as `/Licensed as stated in that document:\s*`?([^`.]+?)`?\s*(?:\.|$)/i`, in linear time. That regex
- * backtracks cubically on long runs of spaces, and contributor text reaches it through the MCP `validate_draft` tool.
+ * The value after "Licensed as stated in that document:", up to a backtick or a sentence-ending full stop. Scanned by
+ * hand, in linear time: a regex here backtracks cubically on long runs of spaces, and contributor text reaches it
+ * through the MCP `validate_draft` tool.
  */
 export function statedLicense(attr: string): string | undefined {
   STATED_PREFIX.lastIndex = 0;
   for (let m = STATED_PREFIX.exec(attr); m; m = STATED_PREFIX.exec(attr)) {
     let rest = attr.slice(STATED_PREFIX.lastIndex, STATED_PREFIX.lastIndex + STATED_MAX).trimStart();
     if (rest.startsWith("`")) rest = rest.slice(1);
-    const end = rest.search(/[`.]/);
+    // A full stop ends the value only at the end of a sentence, so "CC0-1.0 OR MIT" keeps its version number.
+    const end = rest.search(/`|\.(?=\s|$)/);
     const value = end < 0 ? rest : rest.slice(0, end);
     const after = end < 0 ? "" : rest.slice(end);
     if (value && /^`?\s*(?:\.|$)/.test(after)) return value.trim();
@@ -149,7 +179,11 @@ export function findQuotes(body: string, pins: PinFrontMatter[], policy: QuotesP
     const words = countWords(content.join("\n"));
     const template = attributionTemplate(attr) ?? "A";
     const { license, pin } = resolveLicense(attr, template, pins);
-    quotes.push({ line: b.start + 1, words, template, license, pin, className: classFor(license, policy) });
+    // The class comes from a maintainer-written pin record, never from a licence the attribution merely states: an
+    // unpinned Template A quote is held to the unlicensed limits whatever licence it claims (owner decision
+    // 2026-12-16, PR 50295 review). Template B (CC BY 4.0) is restricted either way.
+    const className = pin || template === "B" ? classFor(license, policy) : classFor("none", policy);
+    quotes.push({ line: b.start + 1, words, template, license, pin, className });
   }
   return { quotes, unattributed };
 }
@@ -163,7 +197,10 @@ export function lintQuotes(body: string, path: string, pins: PinFrontMatter[], p
     const c = policy.classes[q.className];
     if (!c) continue;
     if (q.words > c.per_quote) {
-      out.push(err(path, "quote.too-long", `line ${q.line}: quotation of ${q.words} words exceeds ${c.per_quote} for ${q.license} material (REQ-314)`));
+      const unpinned = !q.pin && q.template === "A" && classFor(q.license, policy) !== q.className
+        ? "; the quoted commit matches no pin record, so its stated licence does not count: cite a pinned commit to quote more"
+        : "";
+      out.push(err(path, "quote.too-long", `line ${q.line}: quotation of ${q.words} words exceeds ${c.per_quote} for ${q.license} material${unpinned} (REQ-314)`));
     }
     if (q.license === "CC-BY-4.0" && q.template !== "B") out.push(err(path, "quote.template", `line ${q.line}: CC BY 4.0 material needs Template B`));
     totals.set(q.className, (totals.get(q.className) ?? 0) + q.words);

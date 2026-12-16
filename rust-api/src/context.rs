@@ -5,7 +5,7 @@
 //! - `Ctx` lives as long as one request (or one background job): the content as it was when the request began, and the
 //!   database connection it holds. Handlers take `&Ctx` where TypeScript takes `ctx`.
 use crate::{
-    app::SnapshotCache, checker::{loader, minisign::MinisignKey, model::{GovernanceRoster, RepoContent}, policy::Policy}, db::Db, js, ratelimit::{RateLimiter, WorkBudget}, snapshot_service::SnapshotService,
+    app::SnapshotCache, checker::{loader, minisign::MinisignKey, model::{GovernanceRoster, RepoContent}, policy::Policy}, db::Db, http_boundary::WAITS, js, latch::Latch, ratelimit::{RateLimiter, WorkBudget}, snapshot_service::SnapshotService,
     util::{ApiError, Category, Error, Ms, Res, base64url, hex},
 };
 use parking_lot::{Mutex, RwLock};
@@ -233,7 +233,7 @@ impl App {
         Ctx {
             db: Rc::new(db), config: self.config.read().clone(), secrets: self.secrets.read().clone(), flags: self.flags.read().clone(),
             policy: c.policy, governance: c.governance, repo: c.repo, repo_root: c.repo_root, app: self.clone(),
-            started_over: false, memo: Rc::default(), fixed_now: None, staged: None, deferred: None,
+            waits_for: None, waited_out: false, memo: Rc::default(), fixed_now: None, staged: None, deferred: None,
         }
     }
 }
@@ -259,29 +259,44 @@ impl App {
     /// Commits a transaction that replaces the content. `work` gives the new content and the `seq` of an audit entry of its own.
     /// The caller holds the writer until this returns.
     pub fn publish<T>(&self, db: &Db, work: impl FnOnce() -> Res<(T, Content, i64)>) -> Res<T> {
-        struct ClearNext<'a>(&'a Mutex<Publication>);
-        impl Drop for ClearNext<'_> {
+        /// Also when `work` or the COMMIT panics: else readers would take the content for the one in force once another entry has its `seq`.
+        struct Announced<'a>(&'a Mutex<Publication>);
+        impl Drop for Announced<'_> {
             fn drop(&mut self) {
                 self.0.lock().next = None;
             }
         }
+        let announced = Announced(&self.publication);
         let mut new = None;
-        let _clear = ClearNext(&self.publication);
         let out = db.tx(|| {
             let (out, content, seq) = work()?;
             self.publication.lock().next = Some((content.clone(), seq));
             new = Some(content);
             Ok(out)
         });
-        let mut p = self.publication.lock();
-        p.next = None;
         if let (Ok(_), Some(new)) = (&out, new) {
+            let mut p = self.publication.lock();
+            p.next = None;
             p.generation += 1;
             *self.content.write() = new;
         }
-        drop(p);
-        std::mem::forget(_clear);
+        drop(announced);
         out
+    }
+
+    /// The same for an import without an audit entry of its own. Readers that begin during the COMMIT wait for its end.
+    fn publish_unmarked(&self, db: &Db, work: impl FnOnce() -> Content) -> Res {
+        let mut held = None;
+        db.tx(|| {
+            let content = work();
+            held = Some((self.publication.lock(), content));
+            Ok(())
+        })?;
+        if let Some((mut p, content)) = held {
+            p.generation += 1;
+            *self.content.write() = content;
+        }
+        Ok(())
     }
 }
 
@@ -296,8 +311,11 @@ pub struct Ctx {
     pub repo: Option<Arc<RepoContent>>,
     pub repo_root: Arc<str>,
     pub app: Arc<App>,
-    /// The request ran on a reader first, and its limits are charged.
-    pub started_over: bool,
+    /// Where a request of the server says what it waits for: the server waits, with the thread and the reader free, and asks again.
+    /// Without it a handler waits itself.
+    pub waits_for: Option<Rc<RefCell<Option<Arc<Latch>>>>>,
+    /// It has waited as long as a request may.
+    pub waited_out: bool,
     /// Values kept for this request only: the counterpart of `WeakMap<Ctx, T>`.
     pub memo: Rc<Memo>,
     fixed_now: Option<Ms>,
@@ -386,24 +404,22 @@ impl Ctx {
     pub fn content(&self) -> Content {
         match &self.staged { Some(s) => s.borrow().clone(), None => self.app.content.read().clone() }
     }
-    /// Re-starts a reader snapshot aligned with `App::content` (used after `db.released(...)`).
-    pub fn refresh_read(&self) -> Ctx {
-        if !self.db.is_reader() {
-            return self.clone();
-        }
-        self.db.end_snapshot();
-        let c = self.app.begin_read(&self.db);
-        Ctx { policy: c.policy, governance: c.governance, repo: c.repo, repo_root: c.repo_root, ..self.clone() }
-    }
     /// Runs an import on staged content and puts the result in force, also after a failure: TypeScript leaves what the import
     /// had assigned by then.
     pub fn replacing<T>(&self, import: impl FnOnce(&Ctx) -> Res<T>) -> Res<T> {
-        let ctx = self.staged();
-        let out = import(&ctx);
-        let mut p = self.app.publication.lock();
-        p.generation += 1;
-        *self.app.content.write() = ctx.content();
-        out
+        let (ctx, mut out) = (self.staged(), None);
+        // One transaction, so that no reader sees its rows with the old content. It commits after an error too: what failed was rolled
+        // back by the transaction inside it.
+        self.app.publish_unmarked(&self.db, || { out = Some(import(&ctx)); ctx.content() })?;
+        out.expect("it ran")
+    }
+    /// Waits for `latch`, without the connection. An error ends this attempt: `waits_for` says that it is none.
+    pub fn wait_for(&self, latch: Arc<Latch>) -> Res {
+        if let Some(slot) = &self.waits_for {
+            *slot.borrow_mut() = Some(latch);
+            return Err(Error::Internal(WAITS.into()));
+        }
+        self.db.released(|| { latch.block(); Ok(()) })
     }
     /// Tells a dependency something without waiting: `ctx.autoReview.log(line)`. Allowed inside a transaction.
     pub fn tell(&self, dep: &str, function: &str, args: &[Value]) {

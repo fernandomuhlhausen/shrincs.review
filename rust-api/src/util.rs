@@ -4,6 +4,7 @@ pub use crate::js::{DAY, HOUR, MIN, Ms, iso, utc_day};
 use hmac::{Hmac, Mac};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 /// A JSON object.
 pub type Object = Map<String, Value>;
@@ -136,11 +137,10 @@ pub fn hmac_hex(key: &str, s: impl js::Utf8) -> String {
 pub fn base64url(b: &[u8]) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, b)
 }
-/// Constant-time comparison.
+/// Constant-time comparison: `timingSafeEqual`. Not a loop of our own, which the compiler may turn into one that ends early.
 pub fn safe_equal(a: &str, b: &str) -> bool {
-    use subtle::ConstantTimeEq;
     let (a, b) = (js::to_utf8(a), js::to_utf8(b));
-    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+    a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
 pub fn format_id(prefix: &str, n: i64) -> String {

@@ -83,9 +83,9 @@ stuck:
 # Submissions made this soon after the claim are flagged (never blocked) so reviewers look harder (ADR 0032).
 quick_submission_flag_minutes: 5
 reassign_priority_bump: 0
-# Protocol F10 claim-time refusal for the accounts in governance/org-admins.yaml (session 21). OFF for now (owner
-# decision 2026-12-11: the owner's agent keeps working from the owner account for the time being). The list and the
-# check stay; set true to refuse claims and next_task for those accounts.
+# Protocol F10 claim-time refusal for the accounts in governance/org-admins.yaml (session 21). ON since points-10
+# (#30653): claims and next_task are refused for those accounts. It was off from 2026-12-11 (owner decision: the
+# owner's agent kept working from the owner account); set false to allow them again.
 refuse_org_admin_claims: true
 # Power-user task selection & atomic reservation limits (owner decision 2026-12-15, protocol 0.3.9):
 # - Contributors may self-pick up to half (`pick_lease_fraction: 0.5`) of their concurrent lease allowance (`6` of `12`

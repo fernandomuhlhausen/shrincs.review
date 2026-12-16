@@ -8,13 +8,14 @@
 //! entries hold a word: it ranks nothing. A word in the title counts 3, anywhere else 1, and equal scores come in the order of
 //! the IDs (`search` in tools.rs).
 use super::related_records::{RelatedIndex, RelatedView, Retired};
+use crate::checker::loader::read_content;
 use crate::{
     autoreview::{DesignationRow, public_designation},
     checker::{
         derive::{FindingOutcome, derive_all}, follow_ups::{DerivedLead, FollowUpPolicy, derive_follow_ups, normalise_text}, finding_web::QuestionTasks, knowledge_web::{BuildAtlasOptions, KnowledgeAtlas, build_knowledge_atlas},
         model::{RecordFile, RepoContent}, policy::Policy, text::{ascii_runs, has_word, tokens},
     },
-    context::Ctx, js, task_catalog::Loose, tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, derive_ctx, live_state}, window::task_window, util::{Object, Res, hex, numbers, strings},
+    context::Ctx, js, latch::Latch, task_catalog::Loose, tasks::{LIVE_LEASE_SQL, MERGED_LEASE_SQL, SlotCounts, derive_ctx, live_state}, window::task_window, util::{Object, Res, hex, numbers, strings},
 };
 use indexmap::IndexMap;
 use parking_lot::Mutex;
@@ -332,6 +333,11 @@ impl Corpus {
 
     // ---- search ---------------------------------------------------------------------------------------------------
 
+    /// What the first search would build, while the others wait for the corpus anyway.
+    fn warm(&self) {
+        self.base.words.get_or_init(|| WordIndex::build(&self.base.entries));
+    }
+
     /// `score` for every entry that scores above zero: 1000 for the entry with the ID `raw`; otherwise, for each of the first
     /// 16 words of the query, 3 when the title holds it and 1 when another text or the ID does.
     pub fn scores(&self, words: &[String], raw: &str) -> Vec<(u32, Live<'_>)> {
@@ -407,20 +413,48 @@ fn designation_version(ctx: &Ctx) -> Res<String> {
     Ok(format!("{}:{}", rows.len(), hex(&hash.finalize())))
 }
 
-/// The last corpus, with the content and designations it was built from. The lock is held while one is built, so that
-/// requests at the same time share it.
-type Cache = Mutex<Option<(Arc<RepoContent>, String, Arc<Corpus>)>>;
+/// The last corpus, with the content and designations it was built from, and the build that runs. Requests at the same time share it;
+/// they wait outside, as each of them has a reader.
+#[derive(Default)]
+struct Cache {
+    last: Mutex<Option<(Arc<RepoContent>, String, Arc<Corpus>)>>,
+    building: Mutex<Option<Arc<Latch>>>,
+}
 
 pub fn corpus(ctx: &Ctx) -> Res<Arc<Corpus>> {
+    struct Building<'a>(&'a Cache);
+    impl Drop for Building<'_> {
+        fn drop(&mut self) {
+            if let Some(latch) = self.0.building.lock().take() {
+                latch.open();
+            }
+        }
+    }
     let Some(repo) = &ctx.repo else { return build(ctx, None).map(Arc::new) };
     let version = designation_version(ctx)?;
     let cache = ctx.app.state.get(Cache::default);
-    let mut cache = cache.lock();
-    if let Some((r, v, c)) = &*cache && Arc::ptr_eq(r, repo) && *v == version {
-        return Ok(c.clone());
+    let last = || cache.last.lock().as_ref().filter(|(r, v, _)| Arc::ptr_eq(r, repo) && *v == version).map(|k| k.2.clone());
+    let _building = loop {
+        if let Some(c) = last() {
+            return Ok(c);
+        }
+        let running = {
+            let mut b = cache.building.lock();
+            let running = b.clone();
+            if running.is_none() {
+                *b = Some(Arc::default());
+            }
+            running
+        };
+        // After a wait that was too long it builds its own.
+        match running { Some(latch) if !ctx.waited_out => ctx.wait_for(latch)?, Some(_) => break None, None => break Some(Building(&cache)) }
+    };
+    if let Some(c) = last() {
+        return Ok(c);
     }
     let c = Arc::new(build(ctx, Some(repo))?);
-    *cache = Some((repo.clone(), version, c.clone()));
+    c.warm();
+    *cache.last.lock() = Some((repo.clone(), version, c.clone()));
     Ok(c)
 }
 
@@ -536,7 +570,7 @@ fn read_baselines(root: &Path) -> (Vec<String>, SpecVersions) {
     names.sort();
     names.sort_by(|a, b| number(a).partial_cmp(&number(b)).unwrap());
     // A malformed file is left out: validate reports it.
-    let versions = names.iter().filter_map(|n| Some((n.clone(), js::parse(&js::from_utf8(&std::fs::read(dir.join(n).join("spec-versions.json")).ok()?))?))).collect();
+    let versions = names.iter().filter_map(|n| Some((n.clone(), js::parse(&js::from_utf8(&read_content(root, &format!("baseline/{n}/spec-versions.json")).ok()?))?))).collect();
     (names, versions)
 }
 

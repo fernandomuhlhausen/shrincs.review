@@ -26,19 +26,19 @@ pub fn rpc_error(status: u16, code: i64, message: &str, retry_after: Option<f64>
     if status == 405 { r.header("allow", "POST") } else { r }
 }
 
-/// The shared public-read bucket and a dedicated per-address MCP bucket (policy/rates.yaml mcp_*), then the body.
+/// The shared public-read bucket and a dedicated per-address MCP bucket (policy/rates.yaml mcp_*). They come before the body.
 /// Schnitzel's authenticated bearer bypasses both per-IP buckets for swarm throughput.
-fn admit(ctx: &Ctx, c: &TaskRequest) -> Res<String> {
-    if !ctx.started_over && !c.raw.pre_admitted && !is_schnitzel_bearer(ctx, c.header("authorization").as_deref())? {
+pub fn limits(ctx: &Ctx, c: &TaskRequest) -> Res {
+    if !c.charged && !is_schnitzel_bearer(ctx, c.header("authorization").as_deref())? {
         public_read(ctx, c)?;
         let per_min = ctx.policy.rate("mcp_calls_per_minute_per_address", 60.0);
         ctx.app.ip_limiter.lock().take(&format!("mcp:{}", addr_key(ctx, c)), ctx.policy.rate("mcp_burst", 20.0), per_min / 60_000.0, ctx.now(), "mcp-calls-per-address")?;
     }
-    read_body(c, ctx.policy.rate("mcp_body_limit_bytes", 131_072.0) as usize)
+    Ok(())
 }
 
 fn mcp(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
-    let body = match attempt(admit(ctx, c)) {
+    let body = match attempt(limits(ctx, c).and_then(|()| read_body(c, ctx.policy.rate("mcp_body_limit_bytes", 131_072.0) as usize))) {
         Ok(body) => body,
         Err(Error::Api(e)) => return Ok(rpc_error(e.status, -32000, &e.message(), e.retry_after)),
         Err(e) => return Err(e),

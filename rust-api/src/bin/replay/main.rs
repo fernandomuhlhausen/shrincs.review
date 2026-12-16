@@ -795,25 +795,21 @@ fn request(app: &Arc<App>, tables: &Tables, player: &Player, req: &Request) -> R
     let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
     let raw = RawRequest {
         method: req.method.clone(), path: path.to_owned(), query: query.to_owned(), headers: req.headers.clone(), body: req.body.as_ref().map(Body::bytes).unwrap_or_default(),
-        ..Default::default()
     };
     let matched = app.route(&raw.method, path);
-    let lane = lane(app, &matched, &raw);
     let query_only = |on: bool| tables.db.lock().execute_batch(if on { "PRAGMA query_only = ON" } else { "PRAGMA query_only = OFF" }).unwrap();
-    if lane != Lane::Write {
-        query_only(true);
-    }
-    if lane != Lane::Try {
-        return app.run(matched, raw, Db::hold(&tables.db));
-    }
-    match app.try_read(matched, raw, Db::hold_reader(&tables.db)) {
-        Ok(reply) => reply,
-        Err(again) => {
+    // What comes before a turn at the writer must not write, whatever the lane.
+    query_only(true);
+    let call = match app.enter(matched, raw, Db::hold(&tables.db)) { Ok((call, _)) => call, Err(reply) => return reply };
+    match lane(app, &call) {
+        Lane::Read => app.answer(call, Db::hold(&tables.db)),
+        Lane::Try => app.try_read(call, Db::hold_reader(&tables.db)).unwrap_or_else(|call| {
             // On the server nobody counts the draws of the first attempt. The request ID comes before it.
             player.0.lock().start_over();
             query_only(false);
-            app.run_again(again, Db::hold(&tables.db))
-        }
+            app.answer(call, Db::hold(&tables.db))
+        }),
+        _ => { query_only(false); app.answer(call, Db::hold(&tables.db)) }
     }
 }
 
@@ -858,9 +854,8 @@ fn run_trace(text: &str, o: &Options) -> Vec<Done> {
         };
         // The trace does not say that an app has read workers, but their snapshots have a header of their own.
         if app.snapshots.get().is_none() && text.contains(r#"["vary","Accept-Encoding"]"#) {
-            let open = |query_only: &'static str| { let db = tables.db.clone(); move || { let db = Db::hold(&db); db.batch(&format!("PRAGMA query_only = {query_only}")).unwrap(); db } };
-            let writer = open("OFF");
-            let _ = app.snapshots.set(SnapshotService::new(Box::new(open("ON")), Box::new(move || Some(writer()))));
+            let open = |query_only: &'static str| { let db = tables.db.clone(); Box::new(move || { let db = Db::hold(&db); db.batch(&format!("PRAGMA query_only = {query_only}")).unwrap(); db }) };
+            let _ = app.snapshots.set(SnapshotService::new(open("ON"), open("OFF")));
         }
         {
             let mut c = app.content.write();

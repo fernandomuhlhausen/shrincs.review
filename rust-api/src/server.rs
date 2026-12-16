@@ -10,7 +10,8 @@
 //! |---|---|---|
 //! | Open connections | `MAX_CONNECTIONS` (800) | wait in the listen queue |
 //! | Reads | one per reader connection | wait |
-//! | Writes that wait for the writer | by class, in all 3 of 4 connections (turns.rs) | 503 with `Retry-After` |
+//! | Reads that wait for an answer another request makes | no reader and no thread, 20 s | the last good snapshot, or 503 with `Retry-After` |
+//! | Writes, from their admission to the answer | by class, in all 3 of 4 connections (turns.rs) | 503 with `Retry-After` |
 //! | Writes of the class that can call GitHub, with a thread | `WRITES` (128) | wait in that queue |
 //! | Request body | 512 KiB on `/internal`, the mission and MCP, else 64 KiB; each handler has its own | 413 |
 //! | Headers | 16 KiB, 30 s | 431, or the connection closes |
@@ -20,12 +21,11 @@
 //! the connections to the reads. A read that turns out to write (`Lane::Try`) takes its turn among the writes. `/healthz` has a
 //! connection of its own.
 use crate::{
-    api_config::Settings, api_workers::{Fault, Hooks, Job, Jobs, Listener, Syncing, Work, start_api_workers}, app::{self, Lane}, auth, autoreview, aws::{Lambda, system_now},
-    checker::{internal_hmac::{HEADER_DELIVERY, HEADER_SIGNATURE, HEADER_SIGNATURE_V2, HEADER_TIMESTAMP, HmacHeaders, RequestBinding, verify_internal}, loader},
+    api_config::Settings, api_workers::{Fault, Hooks, Job, Jobs, Listener, Syncing, Work, start_api_workers}, app::{self, Call, Lane, Stopped, refusal}, autoreview, aws::{Lambda, system_now}, checker::loader,
     contentsync::{ContentSync, ContentSyncOptions, GitHubContentFetcher, LoadRepo, Log}, context::{App, CallError, Content, Ctx, DiskLoader, Flags, Host, Outbound}, db::{Db, Shared, open_db, open_reader},
-    github::{GITHUB_TIMEOUT, HttpGitHubClient}, http_boundary::{self as http, INTERNAL_BODY_LIMIT, PUBLIC_BODY_LIMIT, RawRequest, Reply, TaskRequest}, http_client::{Http, Stop}, http_mcp,
+    github::{GITHUB_TIMEOUT, HttpGitHubClient}, http_boundary::{self as http, INTERNAL_BODY_LIMIT, PUBLIC_BODY_LIMIT, RawRequest, Reply}, http_client::{Http, Stop},
     issuefiler::{Broker, BrokerIssueFiler, ISSUE_FILER_TIMEOUT, ReadCredential}, js, leases::{apply_worker_outage_grace, sweep}, links, people::record_throughput_changes, pr_reconcile::{self, CheckedAt, GitHubPullReader, reconcile_prs},
-    snapshot::export_data, snapshot_service::{self, SnapshotService}, tasks::import_repo, prepared, turns::{self, Class, Turns, class_of}, util::{ApiError, Category, Error, Res, not_found},
+    snapshot::export_data, snapshot_service::SnapshotService, tasks::import_repo, prepared, turns::{self, Class, Turns, class_of}, util::{ApiError, Category, Error, Res},
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, future::BoxFuture};
@@ -35,11 +35,11 @@ use hyper_util::{rt::{TokioIo, TokioTimer}, server::graceful::GracefulShutdown};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap, convert::Infallible, io, net::SocketAddr, path::PathBuf, pin::Pin, sync::{Arc, OnceLock, Weak, atomic::{AtomicUsize, Ordering}}, task::{Context, Poll, ready},
+    convert::Infallible, io, net::SocketAddr, path::PathBuf, pin::Pin, sync::{Arc, OnceLock, Weak, atomic::{AtomicUsize, Ordering}}, task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf}, net::{TcpListener, TcpStream}, runtime::Handle, sync::{Notify, Semaphore, watch}, task::{JoinHandle, spawn_blocking}, time::{Sleep, sleep, timeout},
+    io::{AsyncRead, AsyncWrite, ReadBuf}, net::{TcpListener, TcpStream}, runtime::Handle, sync::{Semaphore, watch}, task::{JoinHandle, spawn_blocking}, time::{Sleep, sleep, timeout, timeout_at},
 };
 
 // ---- the clock and the random source ------------------------------------------------------------------------------------------------
@@ -161,91 +161,14 @@ impl Drop for Active {
     }
 }
 
-struct CacheFlight {
-    active: bool,
-    users: usize,
-    notify: Arc<Notify>,
-}
-
-#[derive(Default)]
-struct CacheFlights(Mutex<HashMap<String, CacheFlight>>);
-
-struct CacheLeaderGuard {
-    flights: Arc<CacheFlights>,
-    key: String,
-}
-impl Drop for CacheLeaderGuard {
-    fn drop(&mut self) {
-        let notify = {
-            let mut map = self.flights.0.lock();
-            if let Some(f) = map.get_mut(&self.key) {
-                f.active = false;
-                f.users -= 1;
-                let n = f.notify.clone();
-                if f.users == 0 {
-                    map.remove(&self.key);
-                }
-                Some(n)
-            } else {
-                None
-            }
-        };
-        if let Some(n) = notify {
-            n.notify_waiters();
-        }
-    }
-}
-
-struct CacheFollowerGuard {
-    flights: Arc<CacheFlights>,
-    key: String,
-}
-impl Drop for CacheFollowerGuard {
-    fn drop(&mut self) {
-        let mut map = self.flights.0.lock();
-        if let Some(f) = map.get_mut(&self.key) {
-            f.users -= 1;
-            if f.users == 0 {
-                map.remove(&self.key);
-            }
-        }
-    }
-}
-
-enum CacheRole {
-    Leader(CacheLeaderGuard),
-    Follower(Arc<Notify>, CacheFollowerGuard),
-}
-
-impl CacheFlights {
-    fn enter(self: &Arc<Self>, key: &str) -> CacheRole {
-        let mut map = self.0.lock();
-        let entry = map.entry(key.to_owned()).or_insert_with(|| CacheFlight { active: false, users: 0, notify: Arc::new(Notify::new()) });
-        entry.users += 1;
-        if !entry.active {
-            entry.active = true;
-            CacheRole::Leader(CacheLeaderGuard { flights: self.clone(), key: key.to_owned() })
-        } else {
-            CacheRole::Follower(entry.notify.clone(), CacheFollowerGuard { flights: self.clone(), key: key.to_owned() })
-        }
-    }
-    fn is_active(&self, key: &str) -> bool {
-        self.0.lock().get(key).is_some_and(|f| f.active)
-    }
-}
-
 pub struct Server {
     pub app: Arc<App>,
     pub writer: Shared,
     readers: Vec<Shared>,
-    health: Shared,
+    pub health: Shared,
     next: AtomicUsize,
     reads: Semaphore,
     writes: Semaphore,
-    /// Single admission budget for `Class::Other` across both permit wait and turn wait (leaves a quarter of connections for reads).
-    other_budget: Semaphore,
-    /// Async single-flight table for cached public reads so waiting callers hold neither a reader permit nor a blocking thread.
-    cache_flights: Arc<CacheFlights>,
     pub turns: Arc<Turns>,
     /// One at a time prepares what assignments need.
     preparing: tokio::sync::Mutex<()>,
@@ -295,12 +218,7 @@ fn body_limit(path: &str) -> usize {
 impl Server {
     pub fn new(app: Arc<App>, writer: Shared, readers: Vec<Shared>, health: Shared, stop: Stop, connections: usize) -> Server {
         let reads = Semaphore::new(readers.len());
-        let turns = Turns::new(connections);
-        let other_budget = Semaphore::new(turns.bound(Class::Other));
-        Server {
-            app, writer, readers, health, next: AtomicUsize::new(0), reads, writes: Semaphore::new(WRITES), other_budget,
-            cache_flights: Arc::default(), turns, preparing: Default::default(), active: Arc::new(watch::channel(0).0), stop,
-        }
+        Server { app, writer, readers, health, next: AtomicUsize::new(0), reads, writes: Semaphore::new(WRITES), turns: Turns::new(connections), preparing: Default::default(), active: Arc::new(watch::channel(0).0), stop }
     }
 
     /// A free reader. There is one for whoever holds a permit of `reads`.
@@ -310,92 +228,111 @@ impl Server {
         Db::hold_reader(free.unwrap_or(&self.readers[turn % n]))
     }
 
-    fn healthz_reply(method: &str, status: u16, body: &str) -> Reply {
-        Reply::new(status, "application/json", if method == "HEAD" { "" } else { body })
-            .header("cache-control", "no-store").header("x-content-type-options", "nosniff").header("content-length", body.len().to_string())
-    }
-
-    /// A request that gets no further.
-    fn unanswered(&self, raw: RawRequest) -> TaskRequest {
-        let (path, query) = (http::request_path(&raw.path), js::search_params(&raw.query));
-        TaskRequest { raw, path, query, request_id: format!("req_{}", crate::util::base64url(&self.app.host.random_bytes(9))), params: vec![] }
-    }
-
-    /// Wraps an early reply with standard response headers and HEAD handling.
-    fn early_reply(&self, raw: RawRequest, reply: Reply, head: bool) -> Answer {
-        let c = self.unanswered(raw);
-        let mut r = http::response_headers(&c, reply);
-        if r.encoded {
-            let n = r.body.len().to_string();
-            r = r.header("content-length", n);
+    /// Probes SQLite outside the app's rate limits (ADR 5013). First with `admit`: the refusal of a probe above its rate, without a
+    /// thread and without the database.
+    fn healthz(&self, raw: &RawRequest, admit: bool) -> Option<Reply> {
+        let xff = raw.header("x-forwarded-for");
+        let reply = |status, body: &str| Reply::new(status, "application/json", if raw.method == "HEAD" { "" } else { body })
+            .header("cache-control", "no-store").header("x-content-type-options", "nosniff").header("content-length", body.len().to_string());
+        if admit {
+            return (!app::healthz_allowed(&self.app, xff.as_deref())).then(|| reply(429, "{\"error\":\"rate-limited\"}\n").header("retry-after", "5"));
         }
-        if head {
-            r.body = [].into();
-            if !r.headers.iter().any(|h| h.0 == "content-length") {
-                r = r.header("content-length", "0");
-            }
-        }
-        respond(r)
+        let db = Db::hold_reader(&self.health);
+        Some(match db.exists("SELECT 1", []) { Ok(true) => reply(200, "{\"ok\":true}\n"), _ => reply(503, "{\"ok\":false}\n") })
     }
 
-    /// The 503 of a request that the shutdown found before it could write anything. Preserves the MCP JSON-RPC envelope on `/api/v1/mcp`.
-    fn aborted(&self, raw: RawRequest, reason: &str) -> Reply {
-        let c = self.unanswered(raw);
-        let err = if c.path == "/api/v1/mcp" {
-            http_mcp::rpc_error(503, -32000, &format!("unavailable: {reason}"), None)
-        } else {
-            http::error_response(&ApiError::new(Category::Unavailable, reason))
-        };
-        http::response_headers(&c, err)
+    /// The answer to a request that the shutdown found before it could write anything.
+    fn aborted(&self, call: &Call, reason: &str) -> Reply {
+        refusal(&call.c, ApiError::new(Category::Unavailable, reason).into())
     }
 
     /// The answer to a write that cannot wait any longer.
-    fn busy(&self, work: Waiting) -> Reply {
-        let c = match work { Waiting::New(_, raw) => self.unanswered(raw), Waiting::Again(again) => again.c };
-        let err = if c.path == "/api/v1/mcp" {
-            let e = turns::busy();
-            http_mcp::rpc_error(e.status, -32000, &e.message(), e.retry_after)
-        } else {
-            http::error_response(&turns::busy())
-        };
-        http::response_headers(&c, err)
+    fn busy(&self, call: &Call) -> Reply {
+        refusal(&call.c, turns::busy().into())
+    }
+
+    /// One of the steps before a request may cost something, on a reader.
+    async fn on_reader(self: &Arc<Self>, mut call: Call, active: Active, step: fn(&Ctx, &mut Call) -> Res) -> Result<(Call, Active), Reply> {
+        let permit = tokio::select! { biased; () = self.stop.wait() => None, p = self.reads.acquire() => p.ok().map(|p| p.forget()) };
+        if permit.is_none() {
+            return Err(self.aborted(&call, "request-aborted"));
+        }
+        let (this, permit) = (self.clone(), Permit(self.clone()));
+        let out = spawn_blocking(move || {
+            let _held = permit;
+            match step(&this.app.ctx(this.reader()), &mut call) { Ok(()) => Ok((call, active)), Err(e) => Err(refusal(&call.c, e)) }
+        });
+        out.await.unwrap_or_else(|_| Err(failed()))
+    }
+
+    /// Answers a request on a reader. What others make for it, it waits for without the reader and without a thread.
+    async fn read(self: &Arc<Self>, mut call: Call, mut active: Active) -> Reply {
+        let until = tokio::time::Instant::now() + turns::PATIENCE;
+        let mut waited_out = false;
+        loop {
+            // While it waits here, a request whose client goes away is dropped.
+            let permit = tokio::select! { biased; () = self.stop.wait() => false, p = self.reads.acquire() => p.map(|p| p.forget()).is_ok() };
+            if !permit {
+                return self.aborted(&call, "request-aborted");
+            }
+            let (this, permit) = (self.clone(), Permit(self.clone()));
+            let read = spawn_blocking(move || {
+                // From here on it runs to its end, whatever the client does, and the shutdown waits for it.
+                let _held = permit;
+                (this.app.read(call, waited_out, this.reader()), active)
+            });
+            let latch = match read.await {
+                Ok((Ok(reply), _)) => return reply,
+                Ok((Err(Stopped::Write(call)), active)) => return self.write(Class::Quick, call, active).await,
+                Ok((Err(Stopped::Wait(again, latch)), still)) => { (call, active) = (again, still); latch }
+                Err(_) => return failed(),
+            };
+            waited_out = tokio::select! {
+                biased;
+                () = self.stop.wait() => return self.aborted(&call, "request-aborted"),
+                w = timeout_at(until, latch.wait()) => w.is_err(),
+            };
+        }
     }
 
     /// Answers a request on the writer when its turn comes.
-    async fn write(self: &Arc<Self>, class: Class, mut work: Waiting, mut active: Active) -> Reply {
+    async fn write(self: &Arc<Self>, class: Class, mut call: Call, mut active: Active) -> Reply {
+        // Held until the answer, or until the client is gone: it counts whatever the request waits for.
+        let Some(admitted) = self.turns.admit(class) else { return self.busy(&call) };
+        let admitted = Arc::new(admitted);
         // Content that comes in while it waits has to be prepared again. After the last round the request does that itself.
         for round in 0.. {
             let waited = timeout(turns::PATIENCE, async {
-                // Single `Other` admission budget across both permit wait and turn wait.
+                // The permit comes first: whoever has the turn waits for nothing but the jobs.
                 let permit = if class == Class::Other { Some(WritePermit::get(self).await?) } else { None };
-                Some((self.turns.enter(class)?.turn().await?, permit))
+                Some((self.turns.enter(class).turn().await?, permit))
             });
             // While it waits here, a request whose client goes away is dropped. The stop comes first, also when the turn arrives with
             // it: nothing has begun. A turn that was sent meanwhile goes on to the next one when `waited` is dropped, and in
             // `timeout` the turn comes before the end of the time.
             let waited = tokio::select! {
                 biased;
-                () = self.stop.wait() => return match work { Waiting::New(_, raw) => self.aborted(raw, "request-aborted"), _ => self.busy(work) },
+                () = self.stop.wait() => return self.aborted(&call, "request-aborted"),
                 w = waited => w,
             };
-            let Ok(Some((turn, permit))) = waited else { return self.busy(work) };
-            let this = self.clone();
+            let Ok(Some((turn, permit))) = waited else { return self.busy(&call) };
+            let (this, admitted) = (self.clone(), admitted.clone());
             let out = spawn_blocking(move || {
                 // From here on it runs to its end, whatever the client does, and the shutdown waits for it.
-                let _permit = permit;
+                let _held = (permit, admitted);
                 let mut db = Db::hold_in_turn(&this.writer, &this.turns, turn);
                 if class == Class::Assign && round < 3 {
                     let ctx = this.app.ctx(db);
                     let ready = prepared::ready(&ctx);
-                    match ctx.into_db() { Some(d) if ready => db = d, _ => return Err((work, active)) }
+                    match ctx.into_db() { Some(d) if ready => db = d, _ => return Err((call, active)) }
                 }
-                let reply = match work { Waiting::New(matched, raw) => this.app.run(matched, raw, db), Waiting::Again(again) => this.app.run_again(again, db) };
+                let reply = this.app.answer(call, db);
                 drop(active);
                 Ok(reply)
             });
             match out.await {
                 Ok(Ok(reply)) => return reply,
-                Ok(Err(unprepared)) => (work, active) = unprepared,
+                Ok(Err(unprepared)) => (call, active) = unprepared,
                 Err(_) => return failed(),
             }
             self.prepare().await;
@@ -426,7 +363,7 @@ impl Server {
         if self.stop.stopped() {
             return bare(503);
         }
-        let active = Active::enter(&self.active);
+        let mut active = Active::enter(&self.active);
         let (parts, body) = req.into_parts();
         // Bun refuses these. It also refuses a length given in two ways, as two servers in a row could read it differently; hyper
         // goes by the chunks and closes the connection after the answer.
@@ -436,86 +373,33 @@ impl Server {
             return r;
         }
         let has_body = parts.method != hyper::Method::GET && parts.method != hyper::Method::HEAD;
-        let head = parts.method == hyper::Method::HEAD;
-        let mut raw = RawRequest {
+        let raw = RawRequest {
             method: parts.method.as_str().to_owned(), path: parts.uri.path().to_owned(), query: parts.uri.query().unwrap_or("").to_owned(), headers: headers(&parts.headers), body: vec![],
-            pre_admitted: false,
         };
         if raw.path == "/healthz" && !has_body {
-            // Check rate limit before acquiring the dedicated health reader lock (and before spawning a blocking thread).
-            let xff = http::header_joined(&raw.headers, "x-forwarded-for");
-            if !app::healthz_allowed_app(&self.app, xff.as_deref()) {
-                return respond(Self::healthz_reply(&raw.method, 429, "{\"error\":\"rate-limited\"}\n").header("retry-after", "5"));
-            }
             let this = self.clone();
-            return respond(spawn_blocking(move || {
-                let ctx = this.app.ctx(Db::hold_reader(&this.health));
-                match ctx.db.exists("SELECT 1", []) {
-                    Ok(true) => Self::healthz_reply(&raw.method, 200, "{\"ok\":true}\n"),
-                    _ => Self::healthz_reply(&raw.method, 503, "{\"ok\":false}\n"),
-                }
-            }).await.unwrap_or_else(|_| failed()));
+            if let Some(refusal) = self.healthz(&raw, true) {
+                return respond(refusal);
+            }
+            return respond(spawn_blocking(move || this.healthz(&raw, false)).await.ok().flatten().unwrap_or_else(failed));
         }
-
+        let head = raw.method == "HEAD";
+        let sent = |reply: Reply| respond(if head && !reply.headers.iter().any(|h| h.0 == "content-length") { reply.header("content-length", "0") } else { reply });
+        // What can be refused without the body is refused before it is read, and what can be refused without the writer before it waits
+        // for that: see "before a request may cost something" in app.rs.
         let matched = self.app.route(&raw.method, &raw.path);
-        let norm_path = http::request_path(&raw.path);
-        let xff = http::header_joined(&raw.headers, "x-forwarded-for");
-        let is_internal = norm_path == "/internal" || norm_path.starts_with("/internal/");
-        let limit = body_limit(&raw.path);
-        let declared_len = parts.headers.get("content-length").and_then(|l| l.to_str().ok()?.parse::<u64>().ok());
-        let declared_too_large = declared_len.is_some_and(|l| l > limit as u64);
-
-        // Pre-body-read & pre-Turns admission checks so unauthenticated/rate-limited traffic neither buffers 512 KiB nor starves Class::Quick / SQLite.
-        if is_internal {
-            if let Err(Error::Api(e)) = app::unauth_call_app(&self.app, xff.as_deref(), "internal") {
-                return self.early_reply(raw, http::error_response(&e), head);
-            }
-            raw.pre_admitted = true;
-            if matched.is_none() {
-                let c = self.unanswered(raw);
-                let mut r = http::response_headers(&c, http::failure(not_found("route"), &c));
-                if head && !r.headers.iter().any(|h| h.0 == "content-length") {
-                    r.body = [].into();
-                    r = r.header("content-length", "0");
-                }
-                return respond(r);
-            }
-            if !declared_too_large {
-                let has_hdr = |n: &str| http::header_joined(&raw.headers, n).is_some_and(|v| !v.is_empty());
-                if !has_hdr(HEADER_TIMESTAMP) || !has_hdr(HEADER_DELIVERY) || !has_hdr(HEADER_SIGNATURE) || !has_hdr(HEADER_SIGNATURE_V2) {
-                    return self.early_reply(raw, http::error_response(&ApiError::new(Category::Unauthenticated, "missing-signature-headers")), head);
-                }
-            }
-        } else if matched.is_none() {
-            let c = self.unanswered(raw);
-            let mut r = http::response_headers(&c, http::failure(not_found("route"), &c));
-            if head && !r.headers.iter().any(|h| h.0 == "content-length") {
-                r.body = [].into();
-                r = r.header("content-length", "0");
-            }
-            return respond(r);
+        let mut call = match self.app.begin(matched, raw) { Ok(call) => call, Err(reply) => return sent(reply) };
+        if let Err(e) = app::front_headers(&self.app, &call) {
+            return sent(refusal(&call.c, e));
         }
-
-        if app::requires_session_before_body(&matched) {
-            let authz = http::header_joined(&raw.headers, "authorization");
-            let cookie = http::header_joined(&raw.headers, "cookie");
-            if !auth::has_session_credential(authz.as_deref(), cookie.as_deref()) {
-                return self.early_reply(raw, http::error_response(&ApiError::bare(Category::Unauthenticated)), head);
-            }
+        if app::has_front(call.route) {
+            (call, active) = match self.on_reader(call, active, app::front).await { Ok(next) => next, Err(reply) => return sent(reply) };
         }
-
-        let has_authz = raw.headers.iter().any(|(k, _)| k == "authorization");
-        if matched.as_ref().is_some_and(|m| m.route.path == "/api/v1/mcp" && m.route.method == "POST") && !has_authz {
-            if let Err(Error::Api(e)) = app::mcp_anon_admit_app(&self.app, xff.as_deref()) {
-                return self.early_reply(raw, http_mcp::rpc_error(e.status, -32000, &e.message(), e.retry_after), head);
-            }
-            raw.pre_admitted = true;
-        }
-
         if has_body {
+            let limit = body_limit(&call.c.raw.path);
             let read = async {
                 // A declared length above the limit is refused without reading. One byte more than the limit tells the handler.
-                if declared_too_large {
+                if parts.headers.get("content-length").and_then(|l| l.to_str().ok()?.parse::<u64>().ok()).is_some_and(|l| l > limit as u64) {
                     return Ok(vec![]);
                 }
                 match Limited::new(body, limit).collect().await {
@@ -524,147 +408,21 @@ impl Server {
                     Err(_) => Err(()), // The client went away.
                 }
             };
-            raw.body = tokio::select! {
+            call.c.raw.body = tokio::select! {
                 biased;
-                () = self.stop.wait() => return respond(self.aborted(raw, "shutting-down")),
+                () = self.stop.wait() => return sent(self.aborted(&call, "shutting-down")),
                 out = timeout(BODY_TIME, read) => match out { Ok(Ok(b)) => b, Ok(Err(())) => return bare(400), Err(_) => return bare(408) },
             };
         }
-
-        // Verify `/internal/*` HMAC before entering `Turns(Class::Quick)` so invalid signatures never acquire the writer queue.
-        if is_internal && !declared_too_large && raw.body.len() <= limit {
-            let h = HmacHeaders {
-                timestamp: http::header_joined(&raw.headers, HEADER_TIMESTAMP),
-                delivery: http::header_joined(&raw.headers, HEADER_DELIVERY),
-                signature: http::header_joined(&raw.headers, HEADER_SIGNATURE),
-                signature_v2: http::header_joined(&raw.headers, HEADER_SIGNATURE_V2),
-            };
-            let raw_path_q = if raw.query.is_empty() { raw.path.clone() } else { format!("{}?{}", raw.path, raw.query) };
-            let body_text = if has_body { js::from_utf8(&raw.body) } else { std::borrow::Cow::Borrowed("") };
-            if let Err(reason) = verify_internal(
-                &self.app.secrets.read().internal_hmac_key, &h, &body_text, self.app.host.now(), Some(RequestBinding { method: &raw.method, path_with_query: &raw_path_q }),
-            ) {
-                return self.early_reply(raw, http::error_response(&ApiError::new(Category::Unauthenticated, reason)), head);
-            }
+        if app::has_check(call.route) {
+            (call, active) = match self.on_reader(call, active, app::check).await { Ok(next) => next, Err(reply) => return sent(reply) };
         }
-
-        // Shared snapshot wait happens asynchronously outside `Server::reads` so cold builds cannot exhaust reader permits or stall `/api/v1/status/live`.
-        if app::is_snapshot_route(&matched) && self.app.snapshots.get().is_some() {
-            if !has_authz {
-                if let Err(Error::Api(e)) = app::public_read_app(&self.app, xff.as_deref()) {
-                    return self.early_reply(raw, http::error_response(&e), head);
-                }
-                raw.pre_admitted = true;
-            }
-            let snap = tokio::select! {
-                biased;
-                () = self.stop.wait() => return respond(self.aborted(raw, "request-aborted")),
-                s = SnapshotService::get_async(&self.app) => s,
-            };
-            if let Some(snap) = snap {
-                if !has_authz {
-                    let ae = http::header_joined(&raw.headers, "accept-encoding");
-                    let r = snapshot_service::reply(&snap, ae.as_deref(), self.app.host.now());
-                    return self.early_reply(raw, r, head);
-                }
-                // Authenticated caller (possible schnitzel bypass): check `public_read` on a quick reader without waiting on any build.
-                let permit = tokio::select! { biased; () = self.stop.wait() => false, p = self.reads.acquire() => p.map(|p| p.forget()).is_ok() };
-                if !permit {
-                    return respond(self.aborted(raw, "request-aborted"));
-                }
-                let (this, permit) = (self.clone(), Permit(self.clone()));
-                let reply = spawn_blocking(move || {
-                    let _held = permit;
-                    let ctx = this.app.ctx(this.reader());
-                    let c = this.unanswered(raw);
-                    let out = app::public_read(&ctx, &c).map(|()| snapshot_service::reply(&snap, c.header("accept-encoding").as_deref(), ctx.now()));
-                    let mut r = http::response_headers(&c, out.unwrap_or_else(|e| http::failure(e, &c)));
-                    if c.raw.method == "HEAD" {
-                        r.body = [].into();
-                    }
-                    r
-                }).await.unwrap_or_else(|_| failed());
-                return respond(reply);
-            }
-        }
-
-        // Async single-flight for cached public reads outside `Server::reads` so cold herds do not exhaust reader permits.
-        let mut _cache_leader: Option<CacheLeaderGuard> = None;
-        if let Some(cache_key) = app::coalesced_cache_key(&matched, &raw) {
-            if !has_authz {
-                if let Err(Error::Api(e)) = app::public_read_app(&self.app, xff.as_deref()) {
-                    return self.early_reply(raw, http::error_response(&e), head);
-                }
-                raw.pre_admitted = true;
-                if let Some(hit) = app::cached_hit_app(&self.app, &cache_key) {
-                    return self.early_reply(raw, hit, head);
-                }
-            }
-            loop {
-                match self.cache_flights.enter(&cache_key) {
-                    CacheRole::Leader(guard) => {
-                        _cache_leader = Some(guard);
-                        break;
-                    }
-                    CacheRole::Follower(notify, guard) => {
-                        let notified = notify.notified();
-                        tokio::pin!(notified);
-                        if self.cache_flights.is_active(&cache_key) {
-                            tokio::select! {
-                                biased;
-                                () = self.stop.wait() => return respond(self.aborted(raw, "request-aborted")),
-                                () = notified => {}
-                            }
-                        }
-                        drop(guard);
-                        if !has_authz && let Some(hit) = app::cached_hit_app(&self.app, &cache_key) {
-                            return self.early_reply(raw, hit, head);
-                        }
-                        // Authenticated caller or uncached/failed leader: if cache is now warm for auth caller, break to serve via reader; else retry leadership.
-                        if has_authz && self.app.cache.lock().is_fresh(&cache_key, self.app.host.now()) {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let lane = app::lane(&self.app, &matched, &raw);
-        let mut reply = if lane == Lane::Write {
-            let class = matched.as_ref().map_or(Class::Other, |m| class_of(m.route.method, m.route.path));
-            self.write(class, Waiting::New(matched, raw), active).await
+        sent(if app::lane(&self.app, &call) == Lane::Write {
+            self.write(class_of(call.route.method, call.route.path), call, active).await
         } else {
-            // While it waits here, a request whose client goes away is dropped.
-            let permit = tokio::select! { biased; () = self.stop.wait() => false, p = self.reads.acquire() => p.map(|p| p.forget()).is_ok() };
-            if !permit {
-                return respond(self.aborted(raw, "request-aborted"));
-            }
-            let (this, permit) = (self.clone(), Permit(self.clone()));
-            let read = spawn_blocking(move || {
-                // From here on it runs to its end, whatever the client does, and the shutdown waits for it.
-                let _held = permit;
-                let db = this.reader();
-                if lane == Lane::Read { Ok(this.app.run(matched, raw, db)) } else { this.app.try_read(matched, raw, db).map_err(|again| (again, active)) }
-            });
-            match read.await {
-                Ok(Ok(reply)) => reply,
-                Ok(Err((again, active))) => self.write(Class::Quick, Waiting::Again(again), active).await,
-                Err(_) => failed(),
-            }
-        };
-        drop(_cache_leader);
-        // What Bun sends for a body that it was not told the length of.
-        if head && !reply.headers.iter().any(|h| h.0 == "content-length") {
-            reply = reply.header("content-length", "0");
-        }
-        respond(reply)
+            self.read(call, active).await
+        })
     }
-}
-
-/// A request for the writer.
-enum Waiting {
-    New(Option<app::Matched>, RawRequest),
-    Again(app::Again),
 }
 
 /// The use of a reader, given back when the handler ends.
@@ -675,36 +433,17 @@ impl Drop for Permit {
     }
 }
 
-/// One slot in the unified `Class::Other` admission budget, held across both permit wait and turn wait (and released on cancel).
-struct OtherSlot(Arc<Server>);
-impl OtherSlot {
-    fn try_get(server: &Arc<Server>) -> Option<OtherSlot> {
-        server.other_budget.try_acquire().ok()?.forget();
-        Some(OtherSlot(server.clone()))
-    }
-}
-impl Drop for OtherSlot {
-    fn drop(&mut self) {
-        self.0.other_budget.add_permits(1);
-    }
-}
-
-/// A place among the writes that can have an outbound call under way, paired with its `Class::Other` admission slot.
-struct WritePermit {
-    server: Arc<Server>,
-    _slot: OtherSlot,
-}
+/// A place among the writes that can have an outbound call under way.
+struct WritePermit(Arc<Server>);
 impl WritePermit {
-    /// None when the unified `Class::Other` budget is full.
     async fn get(server: &Arc<Server>) -> Option<WritePermit> {
-        let slot = OtherSlot::try_get(server)?;
         server.writes.acquire().await.ok()?.forget();
-        Some(WritePermit { server: server.clone(), _slot: slot })
+        Some(WritePermit(server.clone()))
     }
 }
 impl Drop for WritePermit {
     fn drop(&mut self) {
-        self.server.writes.add_permits(1);
+        self.0.writes.add_permits(1);
     }
 }
 
@@ -976,7 +715,7 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
         // Unless READ_WORKERS=0: snapshots are built beside the requests, over a reader of their own.
         if s.snapshots_aside {
             let (own, of) = (reader()?, Arc::downgrade(&writer));
-            let writer = move || of.upgrade().map(|w| Db::hold(&w));
+            let writer = move || Db::hold(&of.upgrade().expect("the server has closed the database"));
             let _ = app.snapshots.set(SnapshotService::new(Box::new(move || Db::hold_reader(&own)), Box::new(writer)));
         }
         Ok(Arc::new(Server::new(app, writer, readers, reader()?, server_stop, s.max_connections)))
@@ -1037,11 +776,10 @@ pub async fn serve(mut s: Settings, parts: Parts, signal: impl Future<Output = &
         // Closing checkpoints the write-ahead log, as TypeScript's `db.close()` does.
         let closed = spawn_blocking(move || Arc::into_inner(server).is_some_and(|s| {
             let Server { app, writer, readers, health, .. } = s;
-            // Drain any background snapshot refresh before closing the writer so a compressing refresh cannot later touch a closed DB.
-            if let Some(snaps) = app.snapshots.get() {
-                snaps.shutdown();
-            }
             drop((readers, health));
+            if let Some(snapshots) = app.snapshots.get() {
+                snapshots.stop();
+            }
             // Freeing a gigabyte of records takes seconds, and the process ends now.
             std::mem::forget(app);
             // A snapshot that is just being built may have it for a moment.

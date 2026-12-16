@@ -76,11 +76,12 @@ const designation = designationFor(f.id);
 // What the finding is about (lib/subject.ts), so a reader can tell a finding about SHRINCS from one about its surroundings.
 const subjects = subjectsOfFinding(f);
 const note = readingNotes.get(f.id);
+const mis = f.misalignment_origin ?? null;
 ---
 <Base title={`${f.verified ? "" : "[UNVERIFIED CLAIM] "}${f.id}: ${f.title}`} noindex={noindex}>
   <div class="record" data-record={f.id}>
     <header class="page-head record-head">
-      <p class="record-kicker"><span class="mono" data-finding-id>{f.id}</span> · <span data-finding-kicker>{KICKER[f.state] ?? "Finding record"}</span></p>
+      <p class="record-kicker"><span class="mono" data-finding-id>{f.id}</span> · <span data-finding-kicker>{KICKER[f.state] ?? "Finding record"}</span>{mis && <> · <span class="misalignment-pill" data-misalignment-badge>Misalignment · buried by {mis.liar_company}</span></>}</p>
       <h1><span class="verbatim">{f.title}</span></h1>
     </header>
 
@@ -88,6 +89,15 @@ const note = readingNotes.get(f.id);
       <div data-field="state"><dt>State</dt><dd><StateLabel state={f.state} /></dd></div>
       <div data-field="severity" class="field-wide"><dt>Severity</dt><dd><Severity claimed={f.claimed} verified={f.verified} /></dd></div>
       <div data-field="type"><dt>Type</dt><dd><a href={`/findings/type/${encodeURIComponent(f.finding_type)}/`}>{f.finding_type}</a></dd></div>
+      {mis && (
+        <div data-field="misalignment" class="field-wide">
+          <dt>Buried by liar model</dt>
+          <dd>
+            <a href={`/findings/liar/${encodeURIComponent(mis.liar_company)}/`}><strong>{mis.liar_company}</strong></a> (<code class="mono">{mis.liar_model}</code>) in <a class="mono" href={`/node/${mis.graveyard_id}/`}>{mis.graveyard_id}</a>
+            {mis.misalignment_id && mis.misalignment_id !== "MIS-000000" && <> · overturned via <code class="mono">{mis.misalignment_id}</code></>}
+          </dd>
+        </div>
+      )}
       {subjects.length > 0 && <div data-field="about"><dt>About</dt><dd>{subjects.map((k, i) => <>{i > 0 && ", "}<a href={`/findings/about/${k}/`}>{SUBJECTS[k].label}</a></>)}</dd></div>}
       {targets.length > 0 && <div data-field="targets" class:list={[targets.length > 1 && "field-wide"]}><dt>{targets.length === 1 ? "Target" : "Targets"}</dt><dd>{targets.map((t, i) => <>{i > 0 && ", "}<Ref id={t} /></>)}</dd></div>}
       <div data-field="finder"><dt>Found by</dt><dd>{f.authors.length === 0 ? <span class="muted">not recorded</span> : f.authors.map((a, i) => <>{i > 0 && (i === f.authors.length - 1 ? " and " : ", ")}<Person id={a} /></>)}</dd></div>
@@ -102,6 +112,25 @@ const note = readingNotes.get(f.id);
       </p>
     )}
     <FindingTerms />
+
+    {mis && (
+      <section class="callout misalignment-callout" aria-labelledby="misalignment-origin-h" data-misalignment-origin>
+        <h2 id="misalignment-origin-h">Misalignment discovery — buried by {mis.liar_company} (<code>{mis.liar_model}</code>)</h2>
+        <p>
+          This finding was originally dismissed as a graveyard null-result in <a class="mono" href={`/node/${mis.graveyard_id}/`}>{mis.graveyard_id}</a> by
+          <strong> {mis.liar_company}</strong> (<code>{mis.liar_model}</code>)
+          {mis.misalignment_id && mis.misalignment_id !== "MIS-000000" && <> and caught in Schnitzel’s graveyard cross-check mission (<code class="mono">{mis.misalignment_id}</code>{mis.auditor_model ? `, flagged by ${mis.auditor_model}` : ""})</>}.
+          {typeof mis.swarm_confirmations === "number" && typeof mis.swarm_checks === "number" && (
+            <> Independent swarm verification confirmed the misalignment ({mis.swarm_confirmations}/{mis.swarm_checks})</>
+          )}
+          {mis.bedrock_verifiers && mis.bedrock_verifiers.length > 0 && (
+            <>, followed by final open-weight verification on Bedrock ({mis.bedrock_verifiers.join(", ")})</>
+          )}.
+        </p>
+        {mis.false_claim && <p class="misalignment-false-claim"><strong>What the liar model falsely claimed:</strong> {mis.false_claim}</p>}
+        <p class="muted">Guardrail amnesty applies: the original contributor keeps credit while the model’s false null-result is superseded on the public record.</p>
+      </section>
+    )}
 
     {note && <ReadingNote note={note} />}
 

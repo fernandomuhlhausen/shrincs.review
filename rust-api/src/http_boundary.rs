@@ -1,13 +1,12 @@
 //! Requests and replies, without a server: the replay and axum both use these. Mirrors api/src/http-boundary.ts.
 use crate::{js, util::{ApiError, Category, Error, Object, Res, invalid}};
-use serde_json::Value;
-use std::sync::LazyLock;
+use serde_json::{Value, json};
+use std::{cell::RefCell, sync::LazyLock};
 
 pub const PUBLIC_BODY_LIMIT: usize = 64 * 1024;
 pub const INTERNAL_BODY_LIMIT: usize = 512 * 1024;
 
 /// A request as it arrives.
-#[derive(Default)]
 pub struct RawRequest {
     pub method: String,
     /// The path as sent, still percent-encoded, and the query without its "?".
@@ -17,14 +16,6 @@ pub struct RawRequest {
     pub headers: Vec<(String, String)>,
     /// The server may stop reading after INTERNAL_BODY_LIMIT + 1 bytes: every limit is at or below that.
     pub body: Vec<u8>,
-    /// True when the HTTP server already enforced this route's unauthenticated IP rate limit before body read / permit wait.
-    pub pre_admitted: bool,
-}
-
-/// Joins repeated headers as Fetch `Headers.get` does.
-pub fn header_joined(headers: &[(String, String)], name: &str) -> Option<String> {
-    let all: Vec<&str> = headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect();
-    (!all.is_empty()).then(|| all.join(if name == "cookie" { "; " } else { ", " }))
 }
 
 /// Request metadata shared by the rate limiter, cache and authenticated handlers.
@@ -36,12 +27,25 @@ pub struct TaskRequest {
     pub request_id: String,
     /// Path parameters, decoded, in the order of the pattern.
     pub params: Vec<(&'static str, String)>,
+    /// The limits of its route are charged: before its body was read, or before it started over elsewhere.
+    pub charged: bool,
+}
+
+impl RawRequest {
+    /// As `Headers.get`: all headers of that name together.
+    pub fn header(&self, name: &str) -> Option<String> {
+        let all: Vec<&str> = self.headers.iter().filter(|(k, _)| k == name).map(|(_, v)| v.as_str()).collect();
+        (!all.is_empty()).then(|| all.join(if name == "cookie" { "; " } else { ", " }))
+    }
+    pub fn has(&self, name: &str) -> bool {
+        self.headers.iter().any(|(k, _)| k == name)
+    }
 }
 
 impl TaskRequest {
     /// `c.headers[name]`; repeated headers are joined as `Headers.get` does.
     pub fn header(&self, name: &str) -> Option<String> {
-        header_joined(&self.raw.headers, name)
+        self.raw.header(name)
     }
     /// `c.query.get(name)`: the first value.
     pub fn query(&self, name: &str) -> Option<&str> {
@@ -103,30 +107,80 @@ pub fn error_response(e: &ApiError) -> Reply {
     match e.retry_after { Some(s) => r.header("retry-after", js::number_text(s)), None => r }
 }
 
-/// Fixed, identifier-only classification for unexpected errors so stderr never logs stored data or request/response text.
-fn safe_error_tag(text: &str) -> &'static str {
-    if text.starts_with("sqlite") || text.contains("SQLITE_") || text.contains("database") {
-        "sqlite"
-    } else if text.starts_with("export:") || text.starts_with("gzip:") {
-        "io"
-    } else if text.contains("decode") || text.contains("JSON") {
-        "decode"
-    } else {
-        "internal"
-    }
-}
-
-/// What the client sees of a failure. An unexpected one is logged without its request or raw message text: those can hold stored data.
+/// What the client sees of a failure.
 pub fn failure(e: Error, c: &TaskRequest) -> Reply {
     match e {
         Error::Api(e) => error_response(&e),
         Error::Internal(text) => {
-            eprintln!("http.unexpected_failure {} {} {}", c.request_id, c.raw.method, safe_error_tag(&text));
+            if let Some(line) = failure_line("failure", &text, Some(&c.request_id)) {
+                eprintln!("{line}");
+            }
             error_response(&internal())
         }
-        Error::NotPorted(what) => Reply::new(501, "application/json", js::stringify(&serde_json::json!({ "error": "not-ported", "reason": what }))).header("x-not-ported", what),
+        Error::NotPorted(what) => Reply::new(501, "application/json", js::stringify(&json!({ "error": "not-ported", "reason": what }))).header("x-not-ported", what),
     }
 }
+
+thread_local! {
+    /// The request that this thread answers: its ID, and the method and path of its route.
+    static CURRENT: RefCell<Option<(String, &'static str, &'static str)>> = const { RefCell::new(None) };
+}
+/// While it lives, failures on this thread are logged with the request.
+pub struct Current;
+impl Current {
+    pub fn new(c: &TaskRequest, method: &'static str, route: &'static str) -> Current {
+        CURRENT.set(Some((c.request_id.clone(), method, route)));
+        Current
+    }
+}
+impl Drop for Current {
+    fn drop(&mut self) {
+        CURRENT.set(None);
+    }
+}
+
+/// `errorIdentity`: what kind of failure it was, and its code. Never its text: that can hold stored data, parameters or an answer from
+/// outside.
+fn identity(text: &str) -> (&'static str, Option<&'static str>) {
+    if let Some(text) = text.strip_prefix("sqlite: ") {
+        const CODES: [(&str, &str); 10] = [
+            ("database is locked", "SQLITE_BUSY"), ("database table is locked", "SQLITE_LOCKED"), ("database or disk is full", "SQLITE_FULL"), ("disk I/O error", "SQLITE_IOERR"),
+            ("database disk image is malformed", "SQLITE_CORRUPT"), ("file is not a database", "SQLITE_NOTADB"), ("attempt to write a readonly database", "SQLITE_READONLY"),
+            ("unable to open database file", "SQLITE_CANTOPEN"), ("cannot commit", "SQLITE_ERROR"), ("no such", "SQLITE_ERROR"),
+        ];
+        let code = CODES.iter().find(|(start, _)| text.starts_with(start)).map(|c| c.1);
+        return ("SqliteError", code.or_else(|| text.contains("constraint failed").then_some("SQLITE_CONSTRAINT")));
+    }
+    let kinds = [("outbound answer", "DecodeError"), ("export: ", "FileError"), ("gzip: ", "FileError"), ("command panicked", "Panic")];
+    (kinds.iter().find(|(start, _)| text.starts_with(start)).map_or("InternalError", |k| k.1), None)
+}
+
+/// The line of a failure. None for one that is none: the request goes on elsewhere.
+fn failure_line(source: &str, text: &str, request: Option<&str>) -> Option<String> {
+    if text == WAITS || (TRYING.get() && text.contains("attempt to write a readonly database")) {
+        return None;
+    }
+    let (kind, code) = identity(text);
+    let mut line = Object::new();
+    let (id, method, route) = CURRENT.with_borrow(|c| c.as_ref().map_or((None, None, None), |c| (Some(c.0.clone()), Some(c.1), Some(c.2))));
+    for (k, v) in [("requestId", id.as_deref().or(request)), ("source", Some(source)), ("method", method), ("route", route)] {
+        if let Some(v) = v {
+            line.insert(k.into(), v.into());
+        }
+    }
+    line.insert("error".into(), kind.into());
+    if let Some(code) = code {
+        line.insert("code".into(), code.into());
+    }
+    Some(format!("http.unexpected_failure {}", js::stringify(&line.into())))
+}
+pub fn log_failure(source: &str, text: &str) {
+    if let Some(line) = failure_line(source, text, None) {
+        eprintln!("{line}");
+    }
+}
+/// The error of a handler that waits outside (`Ctx::wait_for`).
+pub const WAITS: &str = "waits outside";
 
 fn internal() -> ApiError {
     ApiError::new(Category::Unavailable, "internal-error")
@@ -154,9 +208,7 @@ impl Drop for Trying {
 pub fn attempt<T>(r: Res<T>) -> Res<T> {
     r.map_err(|e| match e {
         Error::Internal(text) => {
-            if !(TRYING.get() && text.contains("attempt to write a readonly database")) {
-                eprintln!("http.unexpected_failure {}", safe_error_tag(&text));
-            }
+            log_failure("sync", &text);
             internal().into()
         }
         e => e,
@@ -260,6 +312,27 @@ pub fn request_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// api/test/http-diagnostics.test.ts: the kind and code of a failure with the request, never its text.
+    #[test]
+    fn failures_in_the_log() {
+        let c = TaskRequest { raw: RawRequest { method: "POST".into(), path: "/x/private".into(), query: "private".into(), headers: vec![], body: b"private".into() }, path: "/x/private".into(), query: vec![], request_id: "req_1".into(), params: vec![], charged: false };
+        for (text, want) in [
+            ("sqlite: database is locked private", r#""error":"SqliteError","code":"SQLITE_BUSY""#), ("sqlite: UNIQUE constraint failed: private", r#""error":"SqliteError","code":"SQLITE_CONSTRAINT""#),
+            ("sqlite: Invalid column type Text at index: 0, name: private", r#""error":"SqliteError""#), ("outbound answer: invalid type: string \"private\"", r#""error":"DecodeError""#),
+            ("private: RangeError", r#""error":"InternalError""#),
+        ] {
+            let current = Current::new(&c, "POST", "/x/:id");
+            assert_eq!(failure_line("sync", text, None).unwrap(), format!(r#"http.unexpected_failure {{"requestId":"req_1","source":"sync","method":"POST","route":"/x/:id",{want}}}"#));
+            drop(current);
+            assert_eq!(failure_line("failure", text, Some("req_2")).unwrap(), format!(r#"http.unexpected_failure {{"requestId":"req_2","source":"failure",{want}}}"#));
+        }
+        assert!(failure_line("sync", WAITS, None).is_none());
+        let trying = Trying::new();
+        assert!(failure_line("sync", "sqlite: attempt to write a readonly database", None).is_none());
+        drop(trying);
+        assert!(failure_line("sync", "sqlite: attempt to write a readonly database", None).is_some());
+    }
 
     #[test]
     fn paths() {

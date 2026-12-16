@@ -3,7 +3,7 @@
 **Goal:** a Rust server that answers every request as the TypeScript API does and leaves the same rows in the database.
 **Status:** experiment. Nothing here is deployed. Do not deploy it, and do not copy production data off its host.
 
-**Ported commit: `bb028bea4e`** (first `2e1720d27`, then the 22 commits up to this one that change `api/src` or `checker/src`). `main` changes hourly: port this commit only, and list later API changes at the end instead of following them.
+**Ported commit: `2eef1b574a`** (first `2e1720d27`, then 22 commits up to `bb028bea4e`, then 8 more that change `api/src`, `checker/src` or `policy`). `main` changes hourly: port this commit only, and list later API changes at the end instead of following them.
 
 ## What "done" means
 
@@ -225,10 +225,12 @@ The tests leave many rules at one value. `oracle/diff/*.fuzz.ts` makes random da
 | `trees` | derivation, strata and mission tiers, points with and without caps, the desired ledger, on five real commits: freshly imported, and with random designations, leases, audit log, locked points |
 | `cases` | the same rules on small random repos with changed policies |
 | `load`, `fm` | every record of a checkout; damaged front matter |
+| `marks` | `validate_record` on drafts with `.nan`, `.inf` and nulls in place of values |
 | `schema`, `parse`, `fu`, `regex`, `folded` | `validate_record`, `parse_auto_review_output`, follow-ups and similarity, `js::regex`, the fixed patterns |
 - `events` sends webhook events in random order, twice and late, with the reads of the gate and passes of `reconcilePrs` between them. `admin` tries every role, session and signature on every admin and internal route, then random controls, quotas and caps. `autoreview` mixes passes, provider errors, results, changed content, timeouts, caps and maintainer actions, and rebuilds the tables from the audit log. `CASES` is the last seed of `events` and `autoreview`, `FROM` the first.
 - `changes` covers the rules that came with `bb028bea4e`: probation, tier rates, exact duplicate questions and changed task files on import, digest tasks from claim to publication, freed verification slots. `PACKETS=<n>` adds n work packets of each kind on the content of this checkout.
 - `atlas.ts` and `atlas.rs` write the whole atlas of a content tree, built in the four ways the API builds it, with digest shards and the knowledge context of one task in EVERY: `cmp` the two files, some 350 MB each. `atlas-gen.ts` and `atlas-gen.rs` do it for random small trees, with finding webs and lineage.
+- `rules-quotes.ts` and `rules-quotes.rs` compare the quotation limits on random quotes, attributions and pins.
 - `listing.ts` writes `src/mcp/listing.json` from the TypeScript server. Run it when a tool, resource or prompt changes.
 - `mcp.ts` and `mcp.rs` call every MCP tool on a content tree with random arguments, damaged drafts and raw JSON-RPC requests. `mcp.ts` also checks that the word index of the read worker gives what `score()` gives.
 - `reviews.ts` and `reviews.rs` run automatic reviews on a whole content tree: the payloads and the databases must be equal.
@@ -295,18 +297,18 @@ Status is `steps passing / steps`, from `replay -s`, for requests and for direct
 | # | Part | TypeScript | Requests | Calls | Ported |
 |---|---|---|---|---|---|
 | 1 | Foundation: replay tool, state, clock, random, outbound calls, migrations, `tx`, canonical JSON, audit log, errors, HTTP boundary, idempotency, rate limits | `context` `db` `audit` `util` `http-boundary` `mutation-boundary` `ratelimit` `controls` | 62 / 62 | 31 / 31 | **done** |
-| 2 | Sign-in, sessions, people, tiers, throughput | `auth` `http-session-writes` `people` `throughput` `onboarding`, checker `governance` `throughput` | 2,785 / 2,792 | 1,133 / 1,133 | **done**; the other 7 cannot be replayed |
+| 2 | Sign-in, sessions, people, tiers, throughput | `auth` `http-session-writes` `people` `throughput` `onboarding`, checker `governance` `throughput` | 2,791 / 2,798 | 1,133 / 1,133 | **done**; the other 7 cannot be replayed |
 | 3 | Content: loader, policy, governance, schema | checker `loader` `frontmatter` `policy` `schema` | none | none | **done** for what the API uses: refusals, links, `validate_record`. Not ported: what only the command-line tools use (`validateGovernance`, `validatePointsPolicy`, campaign validation) |
 | 4 | Decisions and points | checker `derive` `points` `follow-ups` `auto-review` | none | none | **done** for what the API uses. Not ported: `answerPoints`, `validateFollowUps`, the panel and prompts of the Lambda |
 | 5 | Import and settlement | `tasks` `settle` `window` `replenish` `question-match` `dedup` `linked-accounts` | none | 1,224 / 1,224 | **done**. Five real commits give the same database as TypeScript, from an empty database and from one that the port of `2e1720d27` had written (2,047 tasks rewritten by the first import) |
-| 6 | Leases and dispatch | `leases` `http-lease-writes` `guardrail` `issue-map` `lint` | 1,955 / 1,957 | 744 / 749 | **done**; the other 7 cannot be replayed |
-| 7 | Questions, implementers, reports, missions | `implementers` `questions` `bugreport` `issuefiler` `http-community*` `graveyard-mission` | 605 / 608 | 120 / 120 | **done**, without the client that reaches GitHub (part 11); the other 3 cannot be replayed |
-| 8 | Events, admin, auto-review | `ops` `autoreview` `internal` `pr-reconcile` `http-admin*` `http-internal` | 1,025 / 1,025 | 543 / 549 | **done**; the other 6 cannot be replayed. The clients behind `autoReview.invoke` and `pullReader`, and the timers that call `dispatch` and `reconcile_prs`, belong to part 11 |
-| 9 | Reads: snapshot, board, live status, catalog, history | `snapshot` `snapshot-service` `live-status` `board` `http-catalog` `http-leases` | 413 / 417 | 708 / 714 | **done**; the other 10 cannot be replayed, 9 of them because they read signed releases from a directory that is gone |
-| 10 | Atlas and MCP | checker `knowledge-web`, `mcp/*`, and what `validate_draft` uses: `pins` `plain-writing` `lint-quotes` `validate` | 277 / 282 | 84 / 94 | **done**; the other 15 cannot be replayed. Not ported: `validateKnowledgeWeb`, `rankGraveyardForReverification`, the gate's checks over the whole repository |
+| 6 | Leases and dispatch | `leases` `http-lease-writes` `guardrail` `issue-map` `lint` | 1,956 / 1,958 | 728 / 733 | **done**; the other 7 cannot be replayed |
+| 7 | Questions, implementers, reports, missions | `implementers` `questions` `bugreport` `issuefiler` `http-community*` `graveyard-mission` | 622 / 625 | 120 / 120 | **done**, without the client that reaches GitHub (part 11); the other 3 cannot be replayed |
+| 8 | Events, admin, auto-review | `ops` `autoreview` `internal` `pr-reconcile` `http-admin*` `http-internal` | 1,025 / 1,025 | 542 / 548 | **done**; the other 6 cannot be replayed. The clients behind `autoReview.invoke` and `pullReader`, and the timers that call `dispatch` and `reconcile_prs`, belong to part 11 |
+| 9 | Reads: snapshot, board, live status, catalog, history | `snapshot` `snapshot-service` `live-status` `board` `http-catalog` `http-leases` | 413 / 417 | 706 / 712 | **done**; the other 10 cannot be replayed, 9 of them because they read signed releases from a directory that is gone |
+| 10 | Atlas and MCP | checker `knowledge-web`, `mcp/*`, and what `validate_draft` uses: `pins` `plain-writing` `lint-quotes` `validate` | 280 / 285 | 84 / 94 | **done**; the other 15 cannot be replayed. Not ported: `validateKnowledgeWeb`, `rankGraveyardForReverification`, the gate's checks over the whole repository |
 | 11 | Runtime: content sync, GitHub client, workers, shutdown | `contentsync` `github` `api-workers` `server` | none | none | **written and tested** over HTTP against fake servers on 127.0.0.1 (`tests/clients.rs`, `contentsync.rs`, `workers.rs`, `config.rs`, `server.rs`). No client ever ran against the real services |
 
-All: 11,711 / 11,759, the other 48 cannot be replayed, on the traces of `bb028bea4e` recorded on 2026-12-16.
+All: 11,719 / 11,767, the other 48 cannot be replayed, on the traces of `2eef1b574a`.
 
 Part 2 reaches into parts 5 and 6: signing in and `GET /me` name a first task, so they run the whole ranking of next-task without taking a lease. `next_task` can start from `rank_candidates`.
 
@@ -336,18 +338,22 @@ TypeScript behavior that looks wrong and was copied.
 Behavior that is not copied. Only some of the steps that cannot be replayed show any of it.
 
 - **Cancellation:** TypeScript stops an outbound call when the client disconnects or the server shuts down. These handlers finish.
-- **Output checks:** TypeScript checks some answers against a schema and turns a mismatch into a 503 (`checkedOutput`, `AuditPage`). Rust does not.
+- **Output checks:** TypeScript checks some answers against a schema and turns a mismatch into a 503 (`checkedOutput`). Rust does so only for the payloads of audit entries (`AuditPage`).
 - **JSON:** nesting deeper than 2,000 levels is refused. JavaScript accepts it.
 - **Row types:** a column read as a number fails with a 503 when it holds text, and one read as a person ID when it holds a fraction. `tasks.slots` can, in some tests of the board and catalog: read it there as `AnyCell`.
 - **Policy patterns:** `js::regex` folds case as JavaScript does (`ſ`, `ı` and the Kelvin sign match no ASCII letter). Only a pattern that itself names a character from U+0131 up (as itself or as `\u....`) still folds as `regress` does; no policy file has one. Characters above U+FFFF count as one character, in JavaScript as two.
 - **Refused policy patterns:** `regress` can take all memory on a pattern that repeats too much (`(?:(?:a{5}){5}){5}`, deeper) or repeats what can match nothing (`(a?)*`). `load_policy` stops at such a pattern, and `js::regex` answers None. JavaScript takes it. Other patterns can still be slow, as in JavaScript: `regress` backtracks.
-- **YAML:** refused here and taken by TypeScript: a list or mapping as a key, a value that starts with a comma. `.inf` and `.nan` are null. The text after "invalid YAML:" is libyaml's, so a draft check (`validate_draft`, part 10) words it differently.
+- **YAML:** refused here and taken by TypeScript: a list or mapping as a key, a value that starts with a comma. `.inf` and `.nan` are null in the data, as in JSON; the checks of a record see them (`NonFinite`), though a message about pins can say `null` for `Infinity`, and a policy file with one is refused. The text after "invalid YAML:" is libyaml's, so a draft check (`validate_draft`, part 10) words it differently.
+- **Links out of the checkout:** also `policy/`, `config/project.json`, `protocol/signing-keys.json`, `AGENTS.md` and `spec-versions.json` are read only within it (`loader::read_content`). TypeScript checks this for records and governance only.
 - **Governance files:** an entry without a required field stops the load. TypeScript loads it; CI refuses it before it is merged.
 - **Authors that are no whole number** count as nobody. The schema refuses them.
 - **Model names that are not ASCII:** `text::locale_cmp` knows the order of ASCII only. `GET /guardrails` shows model labels, which are ASCII.
 - **YAML errors:** `validate_draft` and the loader refuse what TypeScript refuses, but libyaml words most errors in its own way. A repeated key, 84% of the errors in damaged real records, reads the same unless its value is empty. In all, 1 of 5 malformed drafts gets another text after "invalid YAML:"; rule and verdict are the same.
 - **Where MCP searches run:** TypeScript answers 13 tools on a read worker, with an SQLite FTS5 index on disk. Rust answers them on a reading connection, with two indexes in memory (some 150 MB for 65,000 records, 500 MB while they are built), and holds the writer otherwise. The first call after an import builds the corpus (1 s) and, for a search, the index (1.5 s): part 11 should build both before new content goes live.
 - **Too many writes:** a write that finds its queue full, or waits 20 s for its turn, gets `503 unavailable: writes-overloaded` with `Retry-After: 5` and has done nothing. TypeScript lets every request wait.
+- **Refusals before the body:** a signed command without signature headers gets its 401 before the body is read. When such a body is also too large and its length is not declared, TypeScript answers 413.
+- **Waiting for an answer that others make:** a cached read or snapshot that takes longer than 20 s answers with the last good snapshot, or `503 unavailable: still-building` with `Retry-After: 5`. TypeScript waits without an end.
+- **A fallback snapshot** that finds a throughput entry missing in the audit log writes it after the build.
 - **One commit per lease command and event:** the idempotency or delivery row, the work and the stored answer are committed together where nobody outside is called. When the process dies in between, nothing is left; in TypeScript the key then answers `mutation-outcome-unknown`.
 - **IDs outside ASCII** in the targets of a record sort differently in digest shards. The schema allows none.
 - **Stored times that are no date** (`2026-13-01` in `review_history`, text in `outage_grace:`) make TypeScript throw in some functions. Rust goes on without them. The schema and the API write none.

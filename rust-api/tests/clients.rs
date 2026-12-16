@@ -527,6 +527,57 @@ async fn takes_the_instance_role_from_the_configured_metadata_service_once() {
     assert_eq!(f.requests().len(), 2);
 }
 
+/// A metadata service that gives another key each time, and can leave fields out.
+async fn role(without: &'static str) -> Fake {
+    let n = AtomicUsize::new(0);
+    Fake::new(move |r| match r.path.as_str() {
+        "/latest/api/token" => Answer::Http(200, vec![], b"session\n".to_vec()),
+        _ if r.header("x-aws-ec2-metadata-token") != Some("session") => status(401),
+        "/latest/meta-data/iam/security-credentials/" => Answer::Http(200, vec![], b"api-role".to_vec()),
+        _ => {
+            let mut keys = json!({ "AccessKeyId": format!("AKID{}", n.fetch_add(1, Ordering::SeqCst)), "SecretAccessKey": "s", "Token": "t", "Expiration": "2099-01-01T00:00:00Z" });
+            keys.as_object_mut().unwrap().remove(without);
+            ok(keys)
+        }
+    }).await
+}
+
+/// Up to six hours of failures otherwise.
+#[tokio::test]
+async fn asks_for_new_credentials_when_aws_refuses_them() {
+    let refusal = |name: &str| Answer::Http(403, vec![("x-amzn-errortype", name.into())], b"{}".to_vec());
+    let f = Fake::replies(vec![status(202), refusal("AccessDeniedException"), refusal("ExpiredTokenException"), refusal("UnrecognizedClientException:http://x/"), status(202), status(202)]).await;
+    let metadata = role("").await;
+    let l = lambda(&f, KeySource::Instance { metadata: metadata.at(), cached: Default::default() });
+    for _ in 0..6 {
+        let _ = l.queue("fn", &json!({})).await;
+    }
+    let used: Vec<_> = f.requests().iter().map(|r| r.header("authorization").unwrap().split(['=', '/']).nth(1).unwrap().to_owned()).collect();
+    // What the role may not do is not the fault of its keys.
+    assert_eq!(used, ["AKID0", "AKID0", "AKID0", "AKID1", "AKID2", "AKID2"]);
+}
+
+#[tokio::test]
+async fn refuses_role_credentials_without_a_session_token() {
+    let (f, metadata) = (Fake::replies(vec![]).await, role("Token").await);
+    let l = lambda(&f, KeySource::Instance { metadata: metadata.at(), cached: Default::default() });
+    for asked in [3, 6] {
+        assert_eq!(l.queue("fn", &json!({})).await.unwrap_err()["name"], "CredentialsProviderError");
+        assert_eq!((metadata.requests().len(), f.requests().len()), (asked, 0)); // And they are not kept.
+    }
+}
+
+/// NO_PROXY does not name the metadata service here. Its name does not exist, so nothing leaves this machine.
+#[tokio::test]
+async fn never_asks_a_proxy_for_credentials() {
+    let (proxy, f) = (role("").await, Fake::replies(vec![]).await);
+    let http = Http::new(vec![], HashMap::from([("HTTPS_PROXY".to_owned(), proxy.base.clone())])).unwrap();
+    let metadata = Base::parse("X", "http://metadata.invalid", true, true).unwrap();
+    let l = Lambda { http, base: f.at(), region: "us-east-1".into(), keys: KeySource::Instance { metadata, cached: Default::default() } };
+    assert_eq!(l.queue("fn", &json!({})).await.unwrap_err()["name"], "CredentialsProviderError");
+    assert_eq!(proxy.requests().len(), 0);
+}
+
 /// Through a proxy as the API host has one (ADR 0034). The name does not exist; the fake proxy sees it and opens nothing.
 #[tokio::test]
 async fn names_the_proxy_for_every_address_but_this_machine() {

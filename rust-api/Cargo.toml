@@ -60,6 +60,7 @@ base64 = "0.22"
 getrandom = "0.3"
 hmac = "0.12"
 sha2 = "0.10"
+# Comparison of secrets in constant time.
 subtle = "2"
 # Git blob IDs in work packets.
 sha1 = "0.10"

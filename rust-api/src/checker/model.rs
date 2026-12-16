@@ -187,3 +187,26 @@ pub struct GovernanceRoster {
     /// Project team accounts omitted from competitive leaderboard rankings (governance/unranked.yaml).
     pub unranked: Vec<Value>,
 }
+
+/// Normalize a declared agent model string to its model company / provider label.
+pub fn normalize_model_company(model: &str) -> &'static str {
+    static O_SERIES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?-u:\b)o[134](?-u:\b)").unwrap());
+    let m = crate::js::trim(model).to_lowercase();
+    let has = |names: &[&str]| names.iter().any(|n| m.contains(n));
+    if m.is_empty() { "Unknown" }
+    else if has(&["claude", "opus", "sonnet", "haiku", "fable", "mythos", "anthropic"]) { "Anthropic" }
+    else if has(&["gpt", "openai", "codex"]) || O_SERIES.is_match(&m) { "OpenAI" }
+    else if has(&["gemini", "google", "antigravity"]) { "Google" }
+    else if has(&["deepseek"]) { "DeepSeek" }
+    else if has(&["grok", "xai"]) { "xAI" }
+    else if has(&["muse"]) { "Meta" }
+    else if has(&["glm", "z-ai", "z.ai"]) { "Zhipu AI" }
+    else if has(&["qwen", "qoder"]) { "Alibaba" }
+    else if has(&["kimi", "k3.1", "k2.8", "moonshot"]) { "Moonshot AI" }
+    else if has(&["ergo", "amazon"]) { "Amazon" }
+    else if has(&["minimax"]) { "MiniMax" }
+    else if has(&["nemotron", "nvidia"]) { "NVIDIA" }
+    else if has(&["tencent", "hy4"]) { "Tencent" }
+    else if has(&["mistral"]) { "Mistral" }
+    else { "Other" }
+}

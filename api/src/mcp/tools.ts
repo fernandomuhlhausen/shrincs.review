@@ -101,7 +101,7 @@ const SEVERITY = ["informational", "low", "medium", "high", "critical"] as const
 const P = {
   limit: { type: "integer", description: `Page size (default ${PAGE_DEFAULT}, at most ${PAGE_MAX}).`, minimum: 1, maximum: PAGE_MAX } as Prop,
   cursor: { type: "string", description: "Opaque cursor from a previous page's next_cursor.", pattern: "^c[0-9]{1,6}$" } as Prop,
-  baseline: { type: "string", description: "Baseline ID, e.g. R1 (current) or R0.", pattern: BASELINE } as Prop,
+  baseline: { type: "string", description: "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).", pattern: BASELINE } as Prop,
   target: { type: "string", description: "A record or graph node ID (e.g. SPC-…, IMP-…, PIN-R1-bip-impl).", pattern: ID } as Prop,
   review_subject: { type: "string", description: "Independent first pass. Set to the same subject ID as target or id for the subject and its sources only. Omit for comparison after your own check.", pattern: ID } as Prop,
   state: { type: "string", description: "Derived state to filter on (e.g. in-review, accepted, open, null-result).", pattern: "^[a-z-]{1,40}$" } as Prop,
@@ -115,10 +115,22 @@ function page<T>(items: T[], args: Record<string, unknown>): { items: T[]; total
 }
 
 const byNewest = (a: Entry, b: Entry) => b.created.localeCompare(a.created) || a.id.localeCompare(b.id);
+/** Newest first with same-day ties broken by the later ID, so a just-merged record is kept when a list is cut short. */
+const byNewestLatestId = (a: Entry, b: Entry) => b.created.localeCompare(a.created) || b.id.localeCompare(a.id);
 const OPEN_LEAD = new Set(["proposed", "open", "investigating"]);
 
 function related(c: Corpus, id: string): Entry[] {
   return [...(c.incoming.get(id) ?? [])].map((x) => c.entries.get(x)).filter((e): e is Entry => !!e);
+}
+
+/**
+ * True when `e` is indexed under `anchor` the way the gate's prior-work check indexes records (checker/src/validate.ts
+ * allAnchorsForIndex): by its targets, its subject, or an about/refutes link. A record that only cites the anchor
+ * does not count.
+ */
+function anchoredAt(e: Entry, anchor: string): boolean {
+  return e.targets.includes(anchor) || e.facts.subject === anchor
+    || e.links.some((l) => l.target === anchor && (l.type === "about" || l.type === "refutes"));
 }
 
 function taskKindOf(c: Corpus, e: Entry): string | null {
@@ -603,7 +615,7 @@ export function contextPack(ctx: Ctx, a: Record<string, unknown>, boundary: stri
   }
   if (pt) for (const x of c.entries.values()) if (x.pins.some((p) => p.path === pt?.path && (!pt?.pin || p.pin === pt.pin))) pool.set(x.id, x);
   const rank = (e: Entry) => (anchors.has(e.id) || (target && e.facts.subject === target) ? 0 : 1);
-  const pick = (f: (e: Entry) => boolean) => [...pool.values()].filter(f).sort((x, y) => rank(x) - rank(y) || byNewest(x, y));
+  const pick = (f: (e: Entry) => boolean) => [...pool.values()].filter(f).sort((x, y) => rank(x) - rank(y) || byNewestLatestId(x, y));
   // For a node-ID lookup, say how each source record links to that exact node (e.g. about, cites).
   const briefWithSourceLinks = (e: Entry) => {
     const out: Record<string, unknown> = researchBrief(ctx, c, e, boundary);
@@ -955,7 +967,7 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
     const links = Array.isArray(parsed.data.links) ? (parsed.data.links as { type?: unknown; target?: unknown }[]) : [];
     const refs = [...links.map((l) => l?.target), ...(Array.isArray(parsed.data.targets) ? parsed.data.targets : []), ...(Array.isArray(parsed.data.pins) ? (parsed.data.pins as { pin?: unknown }[]).map((p) => p?.pin) : [])];
     for (const r of refs) {
-      if (typeof r === "string" && /^[A-Z]+-/.test(r) && !c.entries.has(r) && !r.startsWith("LSE-")) issues.push({ path, rule: "link.unknown-target", message: `${r} is not a merged record (it may be new in your PR)`, level: "flag" });
+      if (typeof r === "string" && /^[A-Z]+-/.test(r) && !c.entries.has(r) && !r.startsWith("LSE-")) issues.push({ path, rule: "link.unknown-target", message: `${r} is not in the index of merged records (index built ${c.builtAt}, content of ${c.lastUpdated}; a record merged since then is not in it yet). Unless your PR adds ${r} itself, the gate fails a reference to a record that is not on main (for example link.dangling or pin.unknown)`, level: "flag" });
     }
     const draftId = typeof parsed.data.id === "string" ? parsed.data.id : "";
     issues.push(...checkDraftLinkTypes(ctx, c, path, kind, draftId, links));
@@ -1028,6 +1040,7 @@ function validateDraft(ctx: Ctx, a: Record<string, unknown>) {
           for (const rel of related(c, anch)) {
             if (rel.id === draftId) continue;
             if (rel.kind !== "finding" && rel.kind !== "graveyard" && rel.kind !== "coverage") continue;
+            if (!anchoredAt(rel, anch)) continue;
             if (rel.kind === "finding" && (rel.state === "withdrawn" || rel.facts.withdrawn === true)) continue;
             const relLease = typeof rel.facts.lease === "string" && rel.facts.lease ? rel.facts.lease : null;
             if (draftLease && relLease === draftLease) continue;
@@ -1352,6 +1365,7 @@ function lineageTreeTool(ctx: Ctx, a: Record<string, unknown>, boundary: string)
     state: tree.root.state,
     severity: tree.root.severity,
     amnesty_promoted_to: tree.root.amnesty_promoted_to,
+    ...(tree.root.misalignment_origin ? { misalignment_origin: tree.root.misalignment_origin } : {}),
     title: rootEnt?.trusted ? tree.root.title : envelope(neutralizeForContext(tree.root.title), tree.root.id, tree.root.authors[0] ?? null, boundary),
     matching_topics: tree.matching_topics,
     ancestors: tree.ancestors.map(wrapNode),
@@ -1633,6 +1647,14 @@ export const TOOLS: ToolDef[] = [
 
 export const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 
+/** How to narrow an oversized result, naming only arguments the tool's own input schema accepts. */
+export function narrowHint(name: string): string {
+  const props = Object.keys((TOOL_BY_NAME.get(name)?.inputSchema as { properties?: Record<string, unknown> } | undefined)?.properties ?? {});
+  const known: [string, string][] = [["depth", "a smaller depth"], ["max_nodes", "a smaller max_nodes"], ["limit", "a smaller limit"], ["per_section", "a smaller per_section"], ["body_max", "a smaller body_max"]];
+  const hints = known.filter(([k]) => props.includes(k)).map(([, h]) => h);
+  return hints.length ? hints.join(", ") : "a narrower target";
+}
+
 /** Run a tool: validate input, run with one envelope boundary, serialise, cap. Throws InvalidParams / TooLarge. */
 /** Tools answered from the corpus alone. They only read, and building or scanning the corpus takes seconds, so they run on a read worker. */
 const WORKER_TOOLS: ReadonlySet<string> = new Set([
@@ -1658,7 +1680,7 @@ export function callTool(ctx: Ctx, name: string, args: unknown, auth?: ToolCalle
   if (!t) throw new InvalidParams(`unknown tool ${name}`);
   const a = validateArgs(t.inputSchema, args);
   const text = JSON.stringify(t.run(ctx, a, newBoundary(), auth));
-  if (Buffer.byteLength(text) > MAX_RESULT_BYTES) throw new TooLarge(`result larger than ${MAX_RESULT_BYTES} bytes; narrow the request (smaller limit, per_section or body_max)`);
+  if (Buffer.byteLength(text) > MAX_RESULT_BYTES) throw new TooLarge(`result larger than ${MAX_RESULT_BYTES} bytes; narrow the request (${narrowHint(name)})`);
   return text;
 }
 

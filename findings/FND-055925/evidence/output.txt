@@ -1,0 +1,169 @@
+hybrid vectors: 8 rows
+  [0] leaf_version=194 control[0]=0xc3 low_bit_set=True len=33 source=control_block error=None
+  [1] leaf_version=194 control[0]=0xc3 low_bit_set=True len=33 source=control_block error=None
+  [2] leaf_version=196 control[0]=0xc5 low_bit_set=True len=33 source=control_block error=None
+  [3] leaf_version=196 control[0]=0xc5 low_bit_set=True len=33 source=control_block error=None
+  [4] leaf_version=194 control[0]=0xc3 low_bit_set=True len=33 source=control_block error='Invalid P-521 Schnorr signature'
+  [5] leaf_version=194 control[0]=0xc3 low_bit_set=True len=33 source=control_block error='Invalid SHRINCS signature'
+  [6] leaf_version=196 control[0]=0xc5 low_bit_set=True len=33 source=control_block error='Invalid P-521 Schnorr signature'
+  [7] leaf_version=196 control[0]=0xc5 low_bit_set=True len=33 source=control_block error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  first-byte counts: {'0xc3': 4, '0xc5': 4}
+  hybrid rows with control[0] low bit clear: []
+  hybrid rows whose expected error mentions a control bit: []
+
+script vectors: 152 rows
+  [0] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [1] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [2] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [3] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [4] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [5] leaf_version=None control[0]=0x50 low_bit_set=False len=6 source=tx witness last item error=None
+  [6] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [7] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [8] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [9] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [10] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [11] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [12] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid Schnorr signature hash type'
+  [13] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [14] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid Schnorr signature hash type'
+  [15] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid Schnorr signature hash type'
+  [16] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [17] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [18] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [19] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Script evaluated without error but finished with a false/empty top stack element'
+  [20] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error=None
+  [21] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Script evaluated without error but finished with a false/empty top stack element'
+  [22] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Invalid SHRINCS signature'
+  [23] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [24] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [25] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [26] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [27] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [28] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [29] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [30] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [31] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [32] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [33] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [34] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid Schnorr signature hash type'
+  [35] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid Schnorr signature hash type'
+  [36] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [37] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [38] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [39] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [40] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [41] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [42] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [43] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [44] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [45] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [46] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [47] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [48] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [49] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [50] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid SHRINCS signature'
+  [51] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [52] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [53] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [54] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [55] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [56] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [57] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [58] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [59] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid Schnorr signature hash type'
+  [60] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid Schnorr signature hash type'
+  [61] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Script evaluated without error but finished with a false/empty top stack element'
+  [62] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [63] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [64] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Public key of a known type has the wrong size'
+  [65] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Public key of a known type has the wrong size'
+  [66] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Public key of a known type has the wrong size'
+  [67] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [68] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [69] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [70] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [71] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [72] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error=None
+  [73] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error=None
+  [74] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error=None
+  [75] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Script evaluated without error but finished with a false/empty top stack element'
+  [76] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Script evaluated without error but finished with a false/empty top stack element'
+  [77] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Invalid SHRINCS signature'
+  [78] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error=None
+  [79] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Script evaluated without error but finished with a false/empty top stack element'
+  [80] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Public key of a known type has the wrong size'
+  [81] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Public key of a known type has the wrong size'
+  [82] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Public key of a known type has the wrong size'
+  [83] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Public key of a known type has the wrong size'
+  [84] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Empty public key in tapscript'
+  [85] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error=None
+  [86] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Push value size limit exceeded'
+  [87] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error=None
+  [88] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Push value size limit exceeded'
+  [89] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='OP_CHECKMULTISIG(VERIFY) is not available in tapscript'
+  [90] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error=None
+  [91] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error=None
+  [92] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error=None
+  [93] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error=None
+  [94] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [95] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [96] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [97] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [98] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [99] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Invalid Schnorr signature hash type'
+  [100] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [101] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [102] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [103] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [104] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [105] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [106] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [107] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [108] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [109] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [110] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [111] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [112] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid P-521 Schnorr signature'
+  [113] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [114] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [115] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [116] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [117] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [118] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid Schnorr signature hash type'
+  [119] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [120] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid signature size for the type of the public key'
+  [121] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Script evaluated without error but finished with a false/empty top stack element'
+  [122] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error=None
+  [123] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [124] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error=None
+  [125] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error=None
+  [126] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Invalid secp256k1 Schnorr signature of a P2MR hybrid key'
+  [127] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [128] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [129] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Script evaluated without error but finished with a false/empty top stack element'
+  [130] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [131] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error='Push value size limit exceeded'
+  [132] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error=None
+  [133] leaf_version=None control[0]=0xc5 low_bit_set=True len=193 source=tx witness last item error=None
+  [134] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Empty public key in tapscript'
+  [135] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [136] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [137] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [138] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Push value size limit exceeded'
+  [139] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error=None
+  [140] leaf_version=None control[0]=0xc1 low_bit_set=True len=193 source=tx witness last item error=None
+  [141] leaf_version=None control[0]=0xc7 low_bit_set=True len=193 source=tx witness last item error=None
+  [142] leaf_version=None control[0]=0xc2 low_bit_set=False len=161 source=tx witness last item error='The lowest bit of the first byte of a P2MR control block must be set'
+  [143] leaf_version=None control[0]=0xc5 low_bit_set=True len=161 source=tx witness last item error='Witness program hash mismatch'
+  [144] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Witness program hash mismatch'
+  [145] leaf_version=None control[0]=0xc3 low_bit_set=True len=129 source=tx witness last item error='Witness program hash mismatch'
+  [146] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Witness program hash mismatch'
+  [147] leaf_version=None control[0]=0xc3 low_bit_set=True len=4129 source=tx witness last item error='Invalid Taproot control block size'
+  [148] leaf_version=None control[0]=0xc3 low_bit_set=True len=193 source=tx witness last item error='Witness program hash mismatch'
+  [149] leaf_version=None control[0]=0xc3 low_bit_set=True len=162 source=tx witness last item error='Invalid Taproot control block size'
+  [150] leaf_version=None control[0]=none low_bit_set=None len=0 source=tx witness last item error='Invalid Taproot control block size'
+  [151] leaf_version=None control[0]=0xc3 low_bit_set=True len=161 source=tx witness last item error='Witness program hash mismatch'
+  first-byte counts: {'0x50': 1, '0xc1': 1, '0xc2': 1, '0xc3': 97, '0xc5': 50, '0xc7': 1}
+  script rows whose expected error is the control-bit rule: [142]
+    row 142: control[0]=0xc2 len=161 source=tx witness last item

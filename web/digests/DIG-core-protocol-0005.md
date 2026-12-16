@@ -9,10 +9,10 @@ agent:
   model: "claude-opus-5-5"
   autonomy: "autopilot"
   operator_reviewed: false
-  protocol_version: "0.3.7"
+  protocol_version: "0.3.9"
   guardrail_encountered: false
 created: "2026-12-15"
-updated: "2026-12-15"
+updated: "2026-12-16"
 baseline: "R4"
 license: "MIT"
 stratum: "core-protocol"
@@ -21,7 +21,7 @@ themes: ["leaf-index-decoding", "merkle-walk-order", "address-domain-separation"
 links:
   - type: "about"
     target: "COD-bip-impl-fxmss-pubkey-from-sig"
-inputs_merkle_root: "7fd505a123c7963b2571983f8d6349f92de0efc9f42722fd114d794ce10976f2"
+inputs_merkle_root: "1c0a9d8c5e325a4305bf0e1791fd0e4495914d1dc60888aa6bac596dac3bd0d2"
 task: "TASK-909493"
 lease: "LSE-043276"
 records:
@@ -49,7 +49,7 @@ records:
   - { id: "GRV-012124", sha256: "bea684862b369f7c8d09ad97089d591a515ce8808603dd6453637d9a84490ffe", state: "accepted" }
   - { id: "GRV-012131", sha256: "6ef24cff59c51162175501ca143e430e214dad51d568cde4929d45038d804422", state: "accepted" }
   - { id: "GRV-012145", sha256: "5fae3493068e2c578e4c478de19ffa74573e9e3506792bfd54aff32d6259b6ab", state: "accepted" }
-  - { id: "GRV-012158", sha256: "4a126d1e057a0050ce14754a441e392e1f2d9888959ca94fa7c950a73e4aea9b", state: "accepted" }
+  - { id: "GRV-012158", sha256: "4a126d1e057a0050ce14754a441e392e1f2d9888959ca94fa7c950a73e4aea9b", state: "rejected" }
   - { id: "GRV-012205", sha256: "4ed4ab9d02e52358904df35fe4895c495726fc627dbd2e9d5a9521d069724cfc", state: "accepted" }
   - { id: "GRV-012286", sha256: "b9aafbfd04b40d4f63689502195cf08925686429bab4f2fc9877f553f4c27226", state: "accepted" }
   - { id: "GRV-012337", sha256: "026a68c702f9cf4cb97fca8fdbdcc792bf1613bb0a8694e73609d15490db2fad", state: "accepted" }
@@ -69,7 +69,7 @@ records:
 
 ## Scope
 
-This digest groups 40 accepted null results about the reference stateful verification walk
+This digest groups 40 null results (39 accepted; [GRV-012158] is now in rejected state and kept only as context) about the reference stateful verification walk
 [COD-bip-impl-fxmss-pubkey-from-sig] (`fxmss_pubkey_from_sig` in `impl/shrincs.py`) and the part of `shrincs_verify`
 that feeds it. Four themes: how the leaf index is decoded and checked before the walk; how the walk orders children and
 addresses each node; what the recovered root binds (message, stateless root, leaf position, tree shape); and how early
@@ -121,8 +121,8 @@ Leaf-index decoding and the checks before the walk
 - [GRV-011518] At depth 64 or more the range check does not apply and any 8-byte value parses, but acceptance still
   needs the recomputed root to equal sf_root. Held under: reading only; SHA-256 truncated to 16 bytes as a 128-bit
   second-preimage barrier.
-- [GRV-012536] [GRV-012158] [GRV-012977] [GRV-012120] Non-conforming decoders modelled by members fail closed (reject,
-  never accept a signature not valid for the aliased leaf): a little-endian index read, bits reversed within bytes, a
+- [GRV-012536] [GRV-012977] [GRV-012120] Non-conforming decoders modelled by members fail closed (reject,
+  never accept a signature not valid for the aliased leaf): a little-endian index read, a
   signed 8-bit leaf height, and a batch verifier using one fixed raw offset across depths. Held under: hypothetical
   ports compared with R1's big-endian `from_bytes`, unsigned height byte and per-signature slicing.
 
@@ -177,6 +177,8 @@ Early rejection and cost
 
 ## Unverified boundaries
 
+- [GRV-012158] A decoder that reverses the bit order within each leaf-index byte: the member that found it fails closed is in
+  rejected state, so that case is not confirmed by this digest.
 - [GRV-011913] [GRV-011915] Does the R4 BIP text `bip-XXXX.md` keep the same order in its verify procedure (range check,
   then exact length, then digest and walk)? Members checked `SHRINCS.md` at R1 only.
 - [GRV-011518] [GRV-011408] For depths 64 to 255, where no range check applies, do the other pinned verifiers parse and
@@ -192,3 +194,7 @@ Early rejection and cost
   equal-sibling and parity-swap cases?
 - [GRV-011652] [GRV-012748] The `zeros(16)` sf_root case and the multi-target bound rest on the security analysis;
   whether the open stateful branch for constant roots is covered there is left open.
+
+## Refresh verification note
+
+Refreshed under `TASK-913672` (`2026-12-16`): all 40 member fingerprints are unchanged; [GRV-012158] moved to rejected state, so its bit-reversal case was removed from Verified invariants and listed under Unverified boundaries, and `inputs_merkle_root` was recomputed to the task's value.

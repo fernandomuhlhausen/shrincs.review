@@ -416,6 +416,11 @@ impl ContentSync {
     pub fn current_sha(&self) -> Option<String> {
         self.state.lock().sha.clone()
     }
+    /// Whether a run is under way or waits.
+    pub fn is_busy(&self) -> bool {
+        let s = self.state.lock();
+        s.running.is_some() || s.queued.is_some() || s.timer.is_some()
+    }
     /// Whether a run waits for the gap to pass.
     pub fn is_held(&self) -> bool {
         self.state.lock().timer.is_some()
@@ -430,12 +435,12 @@ impl ContentSync {
         if self.stop.stopped() {
             return out;
         }
-        let mut s = self.state.lock();
-        self.schedule_locked(&mut s, sha);
+        self.schedule(&mut self.state.lock(), sha);
         out
     }
 
-    fn schedule_locked(self: &Arc<Self>, s: &mut State, sha: Option<String>) {
+    /// `trigger` under the lock.
+    fn schedule(self: &Arc<Self>, s: &mut State, sha: Option<String>) {
         if self.stop.stopped() {
             return;
         }
@@ -444,8 +449,7 @@ impl ContentSync {
         } else if s.timer.is_none() {
             let due = s.last_end.map(|end| end + self.opts.min_gap).filter(|due| *due > Instant::now());
             let Some(due) = due else {
-                drop(self.start(s, sha));
-                return;
+                return drop(self.start(s, sha));
             };
             let sync = self.clone();
             s.timer = Some(tokio::spawn(async move {
@@ -497,14 +501,15 @@ impl ContentSync {
             let failed = |sha: &Option<String>| SyncOutcome::Failed { sha: sha.clone(), error: CANCELLED.into() };
             let out = if this.stop.stopped() { failed(&sha) } else { this.attempt(&sha).await.unwrap_or_else(|Cancelled| failed(&sha)) };
             this.opts.fetcher.settle(out.status() != "failed");
-            {
-                let mut s = this.state.lock();
-                s.running = None;
-                s.last_end = Some(Instant::now());
-                if let Some(next) = s.queued.take() {
-                    this.schedule_locked(&mut s, next);
-                }
+            // What waits is scheduled before anybody else can look: a push that came later would run first, and the older commit would
+            // then replace it, unless the newer one contains it. After a force-push it need not.
+            let mut s = this.state.lock();
+            s.running = None;
+            s.last_end = Some(Instant::now());
+            if let Some(next) = s.queued.take() {
+                this.schedule(&mut s, next);
             }
+            drop(s);
             out
         });
         let run = async { task.await.unwrap_or_else(|_| SyncOutcome::Failed { sha: None, error: "content sync panicked".into() }) }.boxed().shared();

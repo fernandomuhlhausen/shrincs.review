@@ -1,0 +1,82 @@
+grep: grep (GNU grep) 3.11
+coqc: The Coq Proof Assistant, version 8.18.0
+214e5dc6352216e1636d9f9d9666e2a0c0bb40e0  proof/assumptions/check.sh
+8e386d69ecace5da8519db58052400b3f9456401  proof/assumptions/allowed.txt
+
+[base] (no edit): 
+  listed sources compile: yes | unlisted added file: - | audit exit 0
+  audit: == assumptions/check.sh: ALL GATES GREEN ==
+
+[control-1] ssprove/wots/theorem.v: Axiom extra_assumption : False.
+  listed sources compile: yes | unlisted added file: - | audit exit 1
+  audit: FAIL: ssprove declares an assumption outside its allowlisted file(s):
+  audit: ssprove/wots/theorem.v:3:Axiom extra_assumption : False.
+  audit: == assumptions/check.sh: FAILED ==
+
+[case-A] ssprove/wots/theorem.v: Axiom extra_assumption : False. (* companion of ssprove/axioms.v: *)
+  listed sources compile: yes | unlisted added file: - | audit exit 0
+  audit: == assumptions/check.sh: ALL GATES GREEN ==
+
+[control-2] model/math/chain.v: Axiom extra_assumption : False.
+  listed sources compile: yes | unlisted added file: - | audit exit 1
+  audit: FAIL: model declares an assumption outside its allowlisted file(s):
+  audit: model/math/chain.v:3:Axiom extra_assumption : False.
+  audit: == assumptions/check.sh: FAILED ==
+
+[case-B] model/math/chain.v: Axiom extra_assumption : False. (* cf. model/sha256.v: *)
+  listed sources compile: yes | unlisted added file: - | audit exit 0
+  audit: == assumptions/check.sh: ALL GATES GREEN ==
+
+[control-3] model/address.v: Axiom extra_assumption : False.
+  listed sources compile: yes | unlisted added file: - | audit exit 1
+  audit: FAIL: model declares an assumption outside its allowlisted file(s):
+  audit: model/address.v:7:Axiom extra_assumption : False.
+  audit: == assumptions/check.sh: FAILED ==
+
+[case-C] model/address.v: Axiom extra_assumption : False. (* next to Hypothesis Hpb *)
+  listed sources compile: yes | unlisted added file: - | audit exit 0
+  audit: == assumptions/check.sh: ALL GATES GREEN ==
+
+[control-4] vst/verif/all_bodies.v: Axiom extra_assumption : False.
+  listed sources compile: yes | unlisted added file: - | audit exit 1
+  audit: FAIL: vst declares an assumption outside its allowlisted file(s):
+  audit: vst/verif/all_bodies.v:5:Axiom extra_assumption : False.
+  audit: == assumptions/check.sh: FAILED ==
+
+[case-D] vst/verif/all_bodies.v: Axiom extra_assumption : False. (* cf. vst/contract/gprog.v: *)
+  listed sources compile: yes | unlisted added file: - | audit exit 0
+  audit: == assumptions/check.sh: ALL GATES GREEN ==
+
+[control-5] ssprove/extra/more.v: Axiom extra_assumption : False.
+  listed sources compile: yes | unlisted added file: - | audit exit 1
+  audit: FAIL: ssprove declares an assumption outside its allowlisted file(s):
+  audit: ssprove/extra/more.v:1:Axiom extra_assumption : False.
+  audit: == assumptions/check.sh: FAILED ==
+
+[case-E] ssprove/extra/ssprove/axioms.v: Axiom extra_assumption : False.
+  listed sources compile: yes | unlisted added file: - | audit exit 0
+  audit: == assumptions/check.sh: ALL GATES GREEN ==
+
+[case-F] model/extra/model/machine.v: Axiom extra_assumption : False.
+  listed sources compile: yes | unlisted added file: - | audit exit 0
+  audit: == assumptions/check.sh: ALL GATES GREEN ==
+
+[case-G] vst/extra/vst/contract/gprog.v: Axiom extra_assumption : False.
+  listed sources compile: yes | unlisted added file: - | audit exit 0
+  audit: == assumptions/check.sh: ALL GATES GREEN ==
+
+[control-6] assumptions/extra.v: Axiom extra_assumption : False.
+  listed sources compile: yes | unlisted added file: compiled | audit exit 1
+  audit: FAIL: ssprove declares an assumption outside its allowlisted file(s):
+  audit: assumptions/extra.v:1:Axiom extra_assumption : False.
+  audit: == assumptions/check.sh: FAILED ==
+
+[case-H] assumptions/ssprove/axioms.v: Axiom extra_assumption : False.
+  listed sources compile: yes | unlisted added file: compiled | audit exit 0
+  audit: == assumptions/check.sh: ALL GATES GREEN ==
+
+[pinned tree] gate 2 over the tracked proof/ tree of the checkout
+  model: 4 declaration lines; kept by the pinned pattern: 4; of those in an allowlisted file (path-only test): 4; reported: 0
+  ssprove: 7 declaration lines; kept by the pinned pattern: 7; of those in an allowlisted file (path-only test): 7; reported: 0
+  vst: 1 declaration lines; kept by the pinned pattern: 1; of those in an allowlisted file (path-only test): 1; reported: 0
+  tracked .v files under proof/: 100; tracked paths that end in an allowlisted name but are not that file: 0

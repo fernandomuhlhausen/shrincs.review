@@ -1,0 +1,32 @@
+tree_entries 3144 blobs 2804 truncated False
+coverage_upper_paths 0 []
+k1_blobs 13
+  challenge/p824/k1/MOMENTS-2.md
+  challenge/p824/k1/NOTE-2774.md
+  challenge/p824/k1/REPORT-2.md
+  challenge/p824/k1/REPORT.md
+  challenge/p824/k1/clean_mean.py
+  challenge/p824/k1/kill_test.py
+  challenge/p824/k1/second_kill.py
+  challenge/p824/k1/short-forest-2.json
+  challenge/p824/k1/short_hybrid.py
+  challenge/p824/k1/short_local.py
+  challenge/p824/k1/short_occ.py
+  challenge/p824/k1/short_pair.py
+  challenge/p824/k1/witnesses.txt
+check KNOWN-ISSUES.md 11 True
+check challenge/p824/k1/REPORT.md 19 True
+check challenge/p824/k1/REPORT.md 22 True
+check challenge/p824/k1/kill_test.py 16 True
+check challenge/p824/k1/clean_mean.py 17 True
+check challenge/p824/k1/second_kill.py 18 True
+check challenge/p824/k1/short_occ.py 5 True
+
+Source blob SHAs (Git blob SHA-1; verified against pinned recursive tree at 5d977118e6d6629b46dfd205d32a4c7fc0fc35d0):
+KNOWN-ISSUES.md c40a3f56bb75c9bc70331ff92e6e212ea6748308
+challenge/p824/k1/REPORT.md 76cf24ab06105f3f58d05607357b9233c1544ee9
+challenge/p824/k1/kill_test.py c6b6022689d48274696b01693975f0acbc8054f8
+challenge/p824/k1/clean_mean.py d454fe6c3d96f3b34425e01e4a79b280225e21dd
+challenge/p824/k1/second_kill.py 2d06c5f04cd46c36f9a6b5bfca2f29669f309897
+challenge/p824/k1/short_occ.py a699fc66e4b5435e10146869310a061fe0ca547b
+README.md 8f036ec43871e09af5730baf70b60b80091e3396

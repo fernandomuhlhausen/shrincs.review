@@ -18,6 +18,8 @@ paths:
   "bip-XXXX/docs/state.md": "67ab237bca8c7b68ae73153e3ab4020737dc9e9d"
   "bip-XXXX/impl/shrincs.py": "414ed01cf03ab909cc4c3e1e248b890a33d9b04b"
 license: "CC0-1.0 OR MIT"
+license_paths:
+  - "bip-XXXX.md"
 family: "A"
 bip_window: "4a01ad55578d83931ffa4b29f6a8931691725a12"
 adapter: null

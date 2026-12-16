@@ -92,6 +92,7 @@ export function changedFiles(root: string, from: string, to: string): { files: P
       if (mode === "120000") entry.tree = "special";
       else if (mode === "160000") entry.tree = "missing";
       else {
+        if (mode === "100755") entry.executable = true;
         const data = git(root, ["cat-file", "blob", blob]);
         entry.bytes = data.length;
         entry.binary = data.subarray(0, 8000).includes(0);

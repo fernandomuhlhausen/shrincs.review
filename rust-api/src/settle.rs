@@ -346,7 +346,9 @@ pub fn follow_up_credit(ctx: &Ctx, bundles: &[FindingBundle], outcomes: &[Findin
         if !subject.starts_with(FOLLOW_UP_SUBJECT_PREFIX) && !subject.ends_with(QUESTION_SUFFIX) {
             continue;
         }
-        let mut askers = numbers(Some(&parse_json(Some(&askers))));
+        // `JSON.parse(t.subject_authors || "[]")`, which throws: a credit must not be dropped because its row is damaged.
+        let askers = if askers.is_empty() { json!([]) } else { js::parse(&askers).filter(Value::is_array).ok_or_else(|| Error::Internal(format!("task {task}: subject_authors is no JSON list")))? };
+        let mut askers = numbers(Some(&askers));
         askers.retain(|a| !authors.contains(a));
         for (person, centipoints) in askers.iter().zip(split_half_even(credit, &vec![1.0; askers.len()])).filter(|p| p.1 > 0.0) {
             out.push(LedgerDraft { person: *person, centipoints, event: "follow-up-credit".into(), subject: f.id().into(), policy_version: version.into(), note: Some(subject.clone()) });

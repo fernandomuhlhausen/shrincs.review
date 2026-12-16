@@ -106,7 +106,7 @@ export const FOLLOW_UPS_PAGE_MAX = 500;
 export const api = HttpApi.make("CommunityApi").add(
   HttpApiGroup.make("community").add(
     HttpApiEndpoint.get("followUps", "/api/v1/follow-ups", {
-      query: { limit: parameter, offset: parameter },
+      query: { limit: parameter, offset: parameter, target: parameter },
       success: Schema.Struct({ generated_at: Schema.String, follow_ups: FollowUps, priority_proposals: PriorityProposals }),
       error: [InvalidFollowUpsQuery, ...readErrors],
     }),
@@ -115,8 +115,9 @@ export const api = HttpApi.make("CommunityApi").add(
       params: { id: Schema.String }, success: Subject, error: readErrors,
     }),
     HttpApiEndpoint.get("questions", "/api/v1/questions", {
+      query: { target: parameter },
       success: Schema.Struct({ generated_at: Schema.String, questions: Questions, ask: Ask }),
-      error: readErrors,
+      error: [InvalidFollowUpsQuery, ...readErrors],
     }),
     HttpApiEndpoint.get("focus", "/api/v1/implementer/focus", { success: Schema.Struct({ proposals: Entries }), error: readErrors }),
     HttpApiEndpoint.get("contextIndex", "/api/v1/implementer/context-index", {
@@ -127,6 +128,17 @@ export const api = HttpApi.make("CommunityApi").add(
 );
 
 const invalidFollowUpsQuery = (reason: string) => Effect.fail({ error: "invalid-input", reason } as const);
+
+/** A record or graph node ID, up to 126 characters: the longest target a question may name (questions.ts TARGET_RE). */
+const TARGET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,125}$/;
+
+/** Optional `target` filter (a record or graph node ID); absent or empty keeps the full list. */
+function parseTarget(query: URLSearchParams) {
+  const raw = query.get("target");
+  if (raw === null || raw === "") return { ok: true, target: undefined } as const;
+  if (!TARGET_ID.test(raw)) return { ok: false, reason: "target: a record or graph node ID" } as const;
+  return { ok: true, target: raw } as const;
+}
 
 /** Parse opt-in follow-up pagination; absent or empty parameters keep the full unpaginated read. */
 function parseFollowUpPage(query: URLSearchParams) {
@@ -158,10 +170,12 @@ export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "community", (handl
     const { query } = yield* CurrentRequest;
     const parsed = parseFollowUpPage(query);
     if (!parsed.ok) return yield* invalidFollowUpsQuery(parsed.reason);
+    const t = parseTarget(query);
+    if (!t.ok) return yield* invalidFollowUpsQuery(t.reason);
     const page = parsed.page;
     return publicProjectionJson(endpoint, {
       generated_at: iso(ctx.now()),
-      follow_ups: page ? followUpItemsPage(ctx, page.offset, page.limit) : followUpItems(ctx),
+      follow_ups: page ? followUpItemsPage(ctx, page.offset, page.limit, undefined, t.target) : followUpItems(ctx, undefined, t.target),
       priority_proposals: allEntries(ctx, "kind = 'focus'").map((e) => ({
         ...e, state: e.round_task ? "open" : "proposed", task: e.round_task, priority: true,
       } as const)),
@@ -171,9 +185,14 @@ export const layer = (ctx: Ctx) => HttpApiBuilder.group(api, "community", (handl
     generated_at: iso(ctx.now()), ...snapshotSection(ctx), reads: readIndex(),
   })),
   subject: ({ endpoint, params }) => Effect.sync(() => publicProjectionJson(endpoint, subjectView(ctx, params.id))),
-  questions: ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, {
-    generated_at: iso(ctx.now()), questions: questionViews(ctx), ask: howToAsk(ctx),
-  })),
+  questions: ({ endpoint }) => Effect.gen(function* () {
+    const { query } = yield* CurrentRequest;
+    const t = parseTarget(query);
+    if (!t.ok) return yield* invalidFollowUpsQuery(t.reason);
+    return publicProjectionJson(endpoint, {
+      generated_at: iso(ctx.now()), questions: questionViews(ctx, undefined, t.target), ask: howToAsk(ctx),
+    });
+  }),
   focus: ({ endpoint }) => Effect.sync(() => publicProjectionJson(endpoint, { proposals: allEntries(ctx, "kind = 'focus'") })),
   contextIndex: () => Effect.sync(() => ({ generated_at: iso(ctx.now()), context: contextIndex(ctx) })),
 }));

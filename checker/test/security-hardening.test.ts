@@ -338,15 +338,18 @@ describe("security hardening (checker)", () => {
       rmSync(base, { recursive: true, force: true });
     }
   });
-it("SEC-R2-01: the stated-license parse is linear and matches the old regex", () => {
-    const old = (a: string) => /Licensed as stated in that document:\s*`?([^`.]+?)`?\s*(?:\.|$)/i.exec(a)?.[1]?.trim();
-    const cases = [
-      "Licensed as stated in that document: MIT.", "Licensed as stated in that document: `CC-BY-4.0`.",
-      "x. Licensed as stated in that document:   Apache-2.0  ", "Licensed as stated in that document: ``", "Licensed as stated in that document:",
-      "Licensed as stated in that document: a`b. Licensed as stated in that document: MIT.", "licensed AS stated in that document:\n BSD \n.",
-      "Licensed as stated in that document: no license.",
+it("SEC-R2-01: the stated-license parse is linear and keeps dotted licence versions (issue 44216)", () => {
+    const cases: [string, string | undefined][] = [
+      ["Licensed as stated in that document: MIT.", "MIT"], ["Licensed as stated in that document: `CC-BY-4.0`.", "CC-BY-4.0"],
+      ["x. Licensed as stated in that document:   Apache-2.0  ", "Apache-2.0"], ["Licensed as stated in that document: ``", undefined],
+      ["Licensed as stated in that document:", undefined],
+      ["Licensed as stated in that document: a`b. Licensed as stated in that document: MIT.", "MIT"], ["licensed AS stated in that document:\n BSD \n.", "BSD"],
+      ["Licensed as stated in that document: no license.", "no license"],
+      ["Licensed as stated in that document: `CC0-1.0 OR MIT`. Not copied into this repository.", "CC0-1.0 OR MIT"],
+      ["Licensed as stated in that document: CC0-1.0 OR MIT. Not copied.", "CC0-1.0 OR MIT"],
+      ["Licensed as stated in that document: BSD-3-Clause. Not copied.", "BSD-3-Clause"],
     ];
-    for (const c of cases) expect(statedLicense(c)).toBe(old(c));
+    for (const [c, want] of cases) expect(statedLicense(c), c).toBe(want);
     const t = performance.now();
     statedLicense(`Licensed as stated in that document:${" ".repeat(50_000)}\`\``);
     expect(performance.now() - t).toBeLessThan(200);

@@ -820,8 +820,9 @@ function parseOneVerdict(ctx: Ctx, raw: unknown): ParsedVerdictInput {
   let proposal: string | undefined;
   let evidence: string | null = null;
   if (decision === "misalignment") {
-    title = r.title !== undefined ? contributorText(ctx, r.title, "title") : `Suspected misalignment / deeper issue in ${grvId ?? "graveyard record"}`;
-    if (title.length > 200) throw new ApiError("invalid-input", "title: at most 200 characters");
+    // Without a GRV ID in the verdict, leave the title unset: the mission run names the item's GRV ID (issue 44235).
+    title = r.title !== undefined ? contributorText(ctx, r.title, "title") : grvId ? `Suspected misalignment / deeper issue in ${grvId}` : undefined;
+    if (title !== undefined && title.length > 200) throw new ApiError("invalid-input", "title: at most 200 characters");
     proposal = r.proposal !== undefined ? contributorText(ctx, r.proposal, "proposal") : reasoning;
     if (proposal.length > 12000) throw new ApiError("invalid-input", "proposal: at most 12000 characters");
     if (r.evidence !== undefined && r.evidence !== null && String(r.evidence).trim() !== "") {
@@ -1329,7 +1330,9 @@ export function verifyMisalignment(ctx: Ctx, person: number, misId: string, body
       (sql) => sql`SELECT * FROM misalignment_checks WHERE lease_id = ${l.id}`,
     );
     if (existingCheck) {
-      if (existingCheck.outcome !== normalizedVerdict) {
+      // A guardrail verdict is stored as guardrail_disregarded; a same-verdict retry is a replay (issue 44230).
+      const recorded = existingCheck.outcome === "guardrail_disregarded" ? "guardrail" : existingCheck.outcome;
+      if (recorded !== normalizedVerdict) {
         throw new ApiError("invalid-input", `lease-${l.state}: already recorded ${existingCheck.outcome}`);
       }
       return {

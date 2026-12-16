@@ -1,10 +1,10 @@
 //! The startup configuration. The cases are those of api/test/api-config.test.ts, and the rule that no client exists unless its
 //! address is set.
 mod common;
-use common::{Temp, checkout};
+use common::{Temp, checkout, content_tree};
 use serde_json::{Value, json};
-use shrincs_api::{api_config::{Env, Settings, load_api_config}, aws::KeySource};
-use std::{cell::RefCell, fs, path::Path, time::Duration};
+use shrincs_api::{api_config::{Env, Settings, load_api_config}, aws::KeySource, checker::loader};
+use std::{cell::RefCell, fs, os::unix::fs::symlink, path::Path, time::Duration};
 
 const SECRETS: [&str; 3] = ["INTERNAL_HMAC_KEY", "ADDRESS_HASH_KEY", "BOT_REQUEST_KEY"];
 const FAKE: &str = "http://127.0.0.1:9";
@@ -63,6 +63,63 @@ fn real_addresses_are_refused() {
         ("AUTO_REVIEW_FUNCTION_NAME", "r"), ("CONTENT_STATE_DIR", "/nonexistent")]).collect();
     let s = load(checkout(), &all).unwrap();
     assert!(s.issue_filer_absence.is_none() && s.content_sync.is_some() && matches!(s.outside.lambda.unwrap().keys, KeySource::Instance { .. }));
+}
+
+/// reqwest leaves out a proxy that it cannot read, and would connect directly.
+#[test]
+fn a_proxy_that_cannot_be_used_stops_the_start() {
+    for name in ["HTTPS_PROXY", "https_proxy"] {
+        for value in ["10.0.0.1:3128", "proxy", "http://", "socks5://10.0.0.1:1080", "http://user:secret@:3128", "http://10.0.0.1:99999"] {
+            assert_eq!(error(load(checkout(), &[(name, value)])), format!("invalid environment variable {name}"), "{value}");
+        }
+        for value in ["", "http://10.0.0.1:3128", "http://10.0.0.1:3128/", "https://user:secret@proxy.example:3128"] {
+            assert!(load(checkout(), &[(name, value)]).is_ok(), "{value}");
+        }
+    }
+}
+
+/// Contributors write the content. A link to a file outside the checkout is no file, also when its target would do.
+#[test]
+fn links_do_not_lead_out_of_the_checkout() {
+    let t = Temp::new();
+    let (tree, outside) = (t.join("tree"), t.join("outside"));
+    content_tree(&tree, None);
+    fs::create_dir_all(tree.join("protocol")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let keys = r#"{"keys":[]}"#;
+    fs::write(tree.join("protocol/signing-keys.json"), keys).unwrap();
+    load(&tree, &[]).unwrap();
+    let replace = |file: &str, text: Option<&str>| {
+        let (inner, name) = (tree.join(file), file.replace('/', "-"));
+        fs::write(outside.join(&name), text.map_or_else(|| fs::read(&inner).unwrap(), |t| t.into())).unwrap();
+        fs::rename(&inner, t.join("kept")).unwrap();
+        symlink(outside.join(&name), &inner).unwrap();
+        move || { fs::remove_file(&inner).unwrap(); fs::rename(inner.parent().unwrap().parent().unwrap().parent().unwrap().join("kept"), &inner).unwrap() }
+    };
+    let back = replace("config/project.json", None);
+    assert_eq!(error(load(&tree, &[])), "cannot read config/project.json");
+    back();
+    // No keyring is allowed, a link to one is none.
+    let back = replace("protocol/signing-keys.json", Some("no JSON"));
+    assert!(load(&tree, &[]).unwrap().config.minisign_keys.is_empty());
+    back();
+    let back = replace("policy/points.yaml", None);
+    assert_eq!(loader::load_policy(&tree).err().unwrap(), "policy/points.yaml: No such file or directory (os error 2)");
+    back();
+    let own = loader::load_policy(&tree).unwrap().0;
+    if !tree.join("policy/strata.yaml").exists() { fs::write(tree.join("policy/strata.yaml"), "x: 1\n").unwrap() }
+    let back = replace("policy/strata.yaml", Some("stolen: 1\n"));
+    assert_eq!(loader::load_policy(&tree).unwrap().0["strata"].get("stolen"), None);
+    back();
+    assert!(loader::read_content(&tree, "../outside/policy-strata.yaml").is_err());
+    // Within the checkout a link is followed, also when the checkout itself is reached through one.
+    fs::rename(tree.join("policy/points.yaml"), tree.join("policy/real.yaml")).unwrap();
+    symlink("real.yaml", tree.join("policy/points.yaml")).unwrap();
+    symlink(&tree, t.join("current")).unwrap();
+    assert_eq!(loader::load_policy(&t.join("current")).unwrap().0["points"], own["points"]);
+    // A limit that JSON cannot hold must not become "no limit".
+    fs::write(tree.join("policy/rates.yaml"), "a: 1\nb: .inf\n").unwrap();
+    assert_eq!(loader::load_policy(&tree).err().unwrap(), "policy/rates.yaml: .nan and .inf are not supported");
 }
 
 #[test]

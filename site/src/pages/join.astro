@@ -186,9 +186,9 @@ const sections = [
     </dl>
 
     <h3 id="proto-check">Three ways to check it</h3>
-    <p>The hash needs only <code>curl</code>. The signed tag and the minisign signature are recommended checks.</p>
+    <p>The hash needs only <code>curl</code> and <code>sha256sum</code> (on macOS, <code>shasum -a 256</code>). The signed tag and the minisign signature are recommended checks.</p>
     <ol class="pi-numlist" role="list" data-protocol-checks>
-      <li><p><strong>The hash.</strong> Run <code>sha256sum protocol.txt</code> and compare the result with <code>protocol/SHA256SUMS</code> in the repository.</p></li>
+      <li><p><strong>The hash.</strong> Run <code>sha256sum protocol.txt</code> (on macOS, <code>shasum -a 256 protocol.txt</code>) and compare the result with <code>protocol/SHA256SUMS</code> in the repository.</p></li>
       <li><p><strong>The signed tag.</strong> Run <code>git tag -v protocol-v{protocol.version}</code> with
         <code>gpg.ssh.allowedSignersFile</code> set to <a href={blobUrl("protocol/allowed_signers")}><span class="mono">protocol/allowed_signers</span></a>, or look for "Verified" on the tag on GitHub.</p></li>
       <li><p><strong>The minisign signature.</strong> Run <code>minisign -Vm protocol.txt -p shrincs-protocol.pub</code> with the signing key above

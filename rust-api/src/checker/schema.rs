@@ -62,8 +62,9 @@ type Spec = IndexMap<&'static str, (bool, V)>;
 
 struct Check<'a> {
     path: &'a str,
-    nonfinite: &'a HashMap<String, NonFinite>,
     out: Vec<Issue>,
+    /// The nulls that stand for a number JSON does not have, by their address: no absent fields.
+    non_finite: &'a HashMap<*const Value, f64>,
 }
 
 const FORBIDDEN_KEYS: [&str; 3] = ["__proto__", "constructor", "prototype"];
@@ -73,6 +74,11 @@ fn matches(pattern: &str, text: &str) -> bool {
 }
 
 impl Check<'_> {
+    /// The NaN or infinity that a null stands for.
+    fn number(&self, v: &Value) -> Option<f64> {
+        self.non_finite.get(&std::ptr::from_ref(v)).copied()
+    }
+
     fn bad(&mut self, rule: &str, field: &str, message: impl std::fmt::Display) {
         self.out.push(err(self.path, rule, format!("{field}: {message}")));
     }
@@ -127,10 +133,9 @@ impl Check<'_> {
                 Some(n) if n < *min as f64 || n > *max as f64 => self.bad("schema.range", f, format!("must be between {min} and {max}")),
                 _ => {}
             },
-            V::Prob => match (v.as_f64(), self.nonfinite.get(f)) {
-                (_, Some(NonFinite::Inf)) => self.bad("schema.range", f, "must be between 0 and 1"),
-                (None, _) => self.bad("schema.type", f, "must be a number"),
-                (Some(n), _) if !(0.0..=1.0).contains(&n) => self.bad("schema.range", f, "must be between 0 and 1"),
+            V::Prob => match v.as_f64().or_else(|| self.number(v).filter(|n| !n.is_nan())) {
+                None => self.bad("schema.type", f, "must be a number"),
+                Some(n) if !(0.0..=1.0).contains(&n) => self.bad("schema.range", f, "must be between 0 and 1"),
                 _ => {}
             },
             // ISO date (YYYY-MM-DD) or ISO date-time with zone. YAML core schema keeps these as strings.
@@ -148,7 +153,7 @@ impl Check<'_> {
             V::SafePinPath => {
                 self.value(v, &V::LineMax(256), f);
                 if s.is_some_and(|s| s.starts_with('/') || s.contains('\\') || s.split('/').any(|p| p == "..") || s.contains("<<<")) {
-                    self.out.push(err(self.path, &format!("{f}.path"), format!("{f} must be a single-line relative repository path without traversal or envelope markers")));
+                    self.out.push(err(self.path, "schema.path", format!("{f}: must be a single-line relative repository path without traversal or envelope markers")));
                 }
             }
             V::Array(item, min, max) => {
@@ -165,7 +170,7 @@ impl Check<'_> {
             }
             V::AnyOf(what, checks) => {
                 let passes = |check: &V| {
-                    let mut probe = Check { path: self.path, nonfinite: self.nonfinite, out: vec![] };
+                    let mut probe = Check { path: self.path, out: vec![], non_finite: self.non_finite };
                     probe.value(v, check, f);
                     probe.out.is_empty()
                 };
@@ -201,13 +206,8 @@ impl Check<'_> {
         }
         for (name, (required, check)) in spec {
             let field = format!("{prefix}{name}");
-            match data.get(*name) {
+            match data.get(*name).filter(|v| !v.is_null() || self.number(v).is_some()) {
                 None => {
-                    if *required {
-                        self.bad("schema.required", &field, "is required");
-                    }
-                }
-                Some(Value::Null) if !self.nonfinite.contains_key(&field) => {
                     if *required {
                         self.bad("schema.required", &field, "is required");
                     }
@@ -341,6 +341,15 @@ fn receipts() -> Field {
     ]))), 1, 8))
 }
 
+/// Provenance when promoted from an overturned graveyard misalignment, naming the original model.
+fn misalignment_origin() -> Field {
+    opt("misalignment_origin", V::Closed(spec(vec![
+        req("misalignment_id", pattern(r"^MIS-\d{6,}$", "a MIS-NNNNNN misalignment ID")), req("graveyard_id", ids("GRV")), req("liar_model", V::Line), req("liar_company", V::Line),
+        opt("original_authors", array(int(1), 0)), opt("auditor_model", V::Line), opt("swarm_confirmations", int(0)), opt("swarm_checks", int(0)), opt("bedrock_verifiers", array(V::Line, 1)),
+        opt("false_claim", V::MaxLen(500)),
+    ])))
+}
+
 fn web_inputs(max: usize) -> V {
     V::Array(Box::new(V::Closed(spec(vec![
         req("id", target_id()), req("sha256", hash("a 64-hex SHA-256 digest")), req("state", V::Line), opt("severity", V::OneOf(&SEVERITIES)),
@@ -373,7 +382,7 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
             opt("upstream_status", pattern(format!(r"^(?:unknown|acknowledged|disputed-by-author|fixed-at PIN-(?:R\d+|EXT)-{PIN_KEY})$"), "unknown, acknowledged, disputed-by-author or fixed-at <PIN>")),
             opt("author_response", V::Str),
             // ADR-1002: the finder's one pre-quorum amendment (a/<FND-id>) bumps this input from 1 to 2.
-            opt("review_round", V::Int(1, 2)), follow_ups(),
+            opt("review_round", V::Int(1, 2)), misalignment_origin(), follow_ups(),
         ])),
         ("review", extend(common("review", ids("REV"), false, unchecked_pin()), vec![
             req("authors", V::Array(Box::new(int(1)), 1, 1)), req("subject", target_id()), req("subject_blob_sha", hex()), req("review_round", int(1)), opt("task", ids("TASK")), req("lease", ids("LSE")),
@@ -427,7 +436,9 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
             req("object_format", V::OneOf(&["sha1", "sha256"])),
             // Values: blob/tree OID, sha256 digest, or the literal `unverified` where docs/02 gives none (lead decision).
             req("paths", V::Record(r"^\S.*$", Box::new(any_of("a 40/64-hex blob, a sha256:<hex> digest or unverified", vec![hex(), pattern("^sha256:[0-9a-f]{64}$", "sha256:<hex>"), literal("unverified")])), "a path")),
-            req("license", V::Str), req("family", V::OneOf(&["A", "B", "C", "-"])), opt("tier", V::Str), req("bip_window", V::Str), opt("adapter", V::Str), req("constant_time_claim", V::Bool),
+            // The pinned paths the stated licence covers (protocol 6.7: unlicensed files in a licensed repository are quoted under
+            // the unlicensed limits). Absent: the licence covers every pinned path.
+            req("license", V::Str), opt("license_paths", array(V::Str, 0)), req("family", V::OneOf(&["A", "B", "C", "-"])), opt("tier", V::Str), req("bip_window", V::Str), opt("adapter", V::Str), req("constant_time_claim", V::Bool),
             req("date_pinned", V::Date), opt("changed_since_previous", V::Str), opt("citation", V::Record(r"^\S+$", Box::new(V::Str), "a citation key")), opt("unverified", array(V::Str, 0)),
             // Pins are graph roots (§11.4); they may carry the common optional fields.
             opt("authors", author_ids()), opt("agent", agent()), opt("created", V::Date), opt("updated", V::Date), opt("links", array(link(), 0)), opt("sources", array(source(), 0)),
@@ -497,15 +508,27 @@ fn expected_id<'a>(kind: &str, path: &'a str) -> &'a str {
     if matches!(kind, "finding" | "withdrawal") { path.rsplit('/').nth(1).unwrap_or(".") } else { basename(path).strip_suffix(".md").unwrap_or(basename(path)) }
 }
 
+/// `key in value`, which also finds the names that every JavaScript object inherits.
+pub fn has_key(v: &Value, key: &str) -> bool {
+    INHERITED.contains(&key) || match v { Value::Object(o) => o.contains_key(key), Value::Array(a) => key == "length" || key.parse::<usize>().is_ok_and(|i| i < a.len() && i.to_string() == key), _ => false }
+}
+
 /// Names that `in` finds on every object, so TypeScript takes them for known fields.
 const INHERITED: [&str; 12] = [
     "constructor", "__proto__", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "__defineGetter__", "__defineSetter__",
     "__lookupGetter__", "__lookupSetter__",
 ];
 
-/// Validate one record's front matter, rejecting YAML `.nan` / `±.inf` scalars even on optional fields.
-pub fn validate_record_with_nonfinite(kind: &str, path: &str, data: &Object, nonfinite: &HashMap<String, NonFinite>) -> Vec<Issue> {
-    let mut c = Check { path, nonfinite, out: vec![] };
+/// Validate one record's front matter. Errors for missing/wrong-typed fields, derived fields,
+/// control characters and ID/file mismatches; flags for unknown top-level fields. `kind` is a `RecordKind`.
+pub fn validate_record(kind: &str, path: &str, data: &Object) -> Vec<Issue> {
+    validate_marked_record(kind, path, data, &NonFinite::default())
+}
+
+/// `validate_record`, for data in which some nulls are a `.nan` or `.inf`.
+pub fn validate_marked_record(kind: &str, path: &str, data: &Object, non_finite: &NonFinite) -> Vec<Issue> {
+    let non_finite = &non_finite.nulls(data);
+    let mut c = Check { path, out: vec![], non_finite };
     let Some(spec) = SCHEMAS.get(kind) else { return c.out };
     for (k, v) in data {
         c.control_text(k, "<key>");
@@ -524,14 +547,8 @@ pub fn validate_record_with_nonfinite(kind: &str, path: &str, data: &Object, non
         let what = if matches!(kind, "finding" | "withdrawal") { "directory" } else { "file" };
         c.out.push(err(path, "id.file-name", format!("id {id} must equal the {what} name {want}")));
     }
-    semantic_checks(kind, data, path, &mut c.out);
+    semantic_checks(kind, data, path, non_finite, &mut c.out);
     c.out
-}
-
-/// Validate one record's front matter. Errors for missing/wrong-typed fields, derived fields,
-/// control characters and ID/file mismatches; flags for unknown top-level fields. `kind` is a `RecordKind`.
-pub fn validate_record(kind: &str, path: &str, data: &Object) -> Vec<Issue> {
-    validate_record_with_nonfinite(kind, path, data, &HashMap::new())
 }
 
 /// `^<dir>/(<ID>)/<rest>` of a path: the ID.
@@ -542,7 +559,8 @@ fn dir_id<'a>(path: &'a str, dir: &str, prefix: &str, rest: &str) -> Option<&'a 
 }
 
 /// Cross-field rules within one record.
-fn semantic_checks(kind: &str, d: &Object, path: &str, out: &mut Vec<Issue>) {
+fn semantic_checks(kind: &str, d: &Object, path: &str, non_finite: &HashMap<*const Value, f64>, out: &mut Vec<Issue>) {
+    let number = |v: &Value| v.as_f64().or_else(|| non_finite.get(&std::ptr::from_ref(v)).copied());
     let text = |key: &str| d.get(key).and_then(Value::as_str);
     let items = |key: &str| d.get(key).and_then(Value::as_array).map_or(0, Vec::len);
     let mut error = |rule: &str, message: String| out.push(err(path, rule, message));
@@ -562,7 +580,7 @@ fn semantic_checks(kind: &str, d: &Object, path: &str, out: &mut Vec<Issue>) {
     if matches!(kind, "finding" | "review") {
         let subject = text(if kind == "finding" { "id" } else { "subject" });
         for (i, receipt) in d.get("evidence_receipts").and_then(Value::as_array).into_iter().flatten().enumerate() {
-            if receipt.get("pin_index").and_then(Value::as_f64).is_some_and(|n| n >= items("pins") as f64) {
+            if receipt.get("pin_index").and_then(number).is_some_and(|n| n >= items("pins") as f64) {
                 error("receipt.pin-index", format!("evidence_receipts[{i}].pin_index must refer to this record's pins, starting at 0"));
             }
             if let Some(file) = receipt.get("evidence_path").and_then(Value::as_str)
@@ -582,7 +600,7 @@ fn semantic_checks(kind: &str, d: &Object, path: &str, out: &mut Vec<Issue>) {
                 Some(Value::Array(a)) => a.iter().enumerate().map(|(i, v)| (i.to_string(), v)).collect(),
                 _ => return,
             };
-            let total: f64 = shares.iter().fold(0.0, |sum, (_, v)| sum + v.as_f64().unwrap_or(0.0));
+            let total: f64 = shares.iter().fold(0.0, |sum, (_, v)| sum + number(v).unwrap_or(0.0));
             if (total - 1.0).abs() > 1e-9 {
                 error("finding.shares-sum", "co_finder_shares: shares must sum to 1 (REQ-907)".into());
             }
@@ -663,6 +681,11 @@ fn pin_checks(d: &Object, path: &str, error: &mut dyn FnMut(&str, String)) {
     for (p, v) in d.get("paths").and_then(Value::as_object).into_iter().flatten() {
         if p.ends_with('/') && *v != json!("unverified") {
             error("pin.directory-path", format!("paths.{p}: directory entries must have the value unverified"));
+        }
+    }
+    if let (Some(Value::Array(licensed)), Some(paths @ (Value::Object(_) | Value::Array(_)))) = (d.get("license_paths"), d.get("paths")) {
+        for p in licensed.iter().map(|p| js::string_of(Some(p))).filter(|p| !has_key(paths, p)) {
+            error("pin.license-paths", format!("license_paths: {p} is not one of this pin's paths"));
         }
     }
     if d.get("first_party").is_some_and(|v| *v != Value::Bool(false)) {

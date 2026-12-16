@@ -137,9 +137,9 @@ pub fn auto_task_follow_ups(leads: &[DerivedLead], p: &FollowUpPolicy, bypass_da
 }
 
 /// The public form of derived leads, with contributor text enveloped. `boundary`: None draws one, also when there is no lead.
-pub fn follow_up_views(ctx: &Ctx, leads: &[DerivedLead], boundary: Option<&str>) -> Vec<Value> {
+pub fn follow_up_views<'a>(ctx: &Ctx, leads: impl IntoIterator<Item = &'a DerivedLead>, boundary: Option<&str>) -> Vec<Value> {
     let boundary = boundary.map_or_else(|| super::envelope::new_boundary(ctx), str::to_owned);
-    leads.iter().map(|d| {
+    leads.into_iter().map(|d| {
         let wrap = |text: &str| envelope(ctx, text, &d.id, d.credited.first().copied(), Some(&boundary));
         json!({
             "id": d.id, "source": d.source, "state": d.state, "promoted_to": d.promoted_to, "suggested_kind": d.suggested_kind, "severity_guess": d.severity_guess,

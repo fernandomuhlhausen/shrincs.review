@@ -38,34 +38,34 @@ impl KeySource {
         let text = |r| async { Ok::<_, Fault>(js::from_utf8(&read(r).await?).into_owned()) };
         let fetched = within(Duration::from_secs(5), async {
             let ok = |r: reqwest::Response| if r.status().is_success() { Ok(r) } else { Err(Fault::Body) };
-            let token = http.request(Method::PUT, &metadata.at("/latest/api/token")).header("x-aws-ec2-metadata-token-ttl-seconds", "21600");
-            let token = text(ok(send(token).await?)?).await?.trim().to_owned();
-            if token.is_empty() {
-                return Err(Fault::Body);
-            }
-            let get = |path: String| send(http.request(Method::GET, &metadata.at(&path)).header("x-aws-ec2-metadata-token", &token));
+            let token = http.request_direct(Method::PUT, &metadata.at("/latest/api/token")).header("x-aws-ec2-metadata-token-ttl-seconds", "21600");
+            let token = text(ok(send(token).await?)?).await?;
+            let get = |path: String| send(http.request_direct(Method::GET, &metadata.at(&path)).header("x-aws-ec2-metadata-token", token.trim()));
             let role = text(ok(get("/latest/meta-data/iam/security-credentials/".into()).await?)?).await?;
             let role = js::encode_uri_component(role.lines().next().unwrap_or("").trim());
             let body = text(ok(get(format!("/latest/meta-data/iam/security-credentials/{role}")).await?)?).await?;
             js::parse(&body).ok_or(Fault::Body)
         }).await.map_err(drop)?;
         let field = |k: &str| fetched.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
-        // EC2 instance-role credentials are temporary STS keys and always require `Token`.
+        // The keys of a role are temporary and worth nothing without their session token.
         let keys = Arc::new(Keys { id: field("AccessKeyId").ok_or(())?, secret: field("SecretAccessKey").ok_or(())?, session: Some(field("Token").ok_or(())?) });
         let until = field("Expiration").and_then(|e| js::parse_date(&e)).ok_or(())? - 5 * 60_000;
         *cached.lock() = Some((keys.clone(), until));
         Ok(keys)
     }
 
-    /// Evicts cached instance-role credentials if they match `access_key_id` (e.g., after ExpiredTokenException / UnrecognizedClientException).
-    fn invalidate(&self, access_key_id: &str) {
+    /// After AWS refused them: the next call asks the metadata service again. Otherwise keys that a changed role or clock made useless
+    /// would be used for up to six hours.
+    fn invalidate(&self, refused: &Arc<Keys>) {
         if let KeySource::Instance { cached, .. } = self {
-            let mut slot = cached.lock();
-            if slot.as_ref().is_some_and(|(k, _)| k.id == access_key_id) {
-                *slot = None;
-            }
+            cached.lock().take_if(|(keys, _)| Arc::ptr_eq(keys, refused));
         }
     }
+}
+
+/// The errors that say that the credentials, not the request, are refused.
+fn refuses_credentials(e: &InvokeError) -> bool {
+    matches!(e["name"].as_str(), Some("ExpiredTokenException" | "UnrecognizedClientException" | "InvalidClientTokenId" | "ExpiredToken"))
 }
 
 fn hmac(key: &[u8], text: &str) -> Vec<u8> {
@@ -150,11 +150,11 @@ impl Lambda {
         if status < 300 {
             return Ok(Answer { status, function_error, body });
         }
-        let err = service_error(status, error_type, &body);
-        if matches!(err.get("name").and_then(Value::as_str), Some("ExpiredTokenException" | "UnrecognizedClientException")) {
-            self.keys.invalidate(&keys.id);
+        let error = service_error(status, error_type, &body);
+        if refuses_credentials(&error) {
+            self.keys.invalidate(&keys);
         }
-        Err(err)
+        Err(error)
     }
 
     /// Runs the function and gives its answer (InvocationType RequestResponse).

@@ -3,12 +3,12 @@
 //! Each `http_*.rs` file holds a table of its routes (`ROUTES`); `TABLES` below lists them. `App::route` finds the route,
 //! `App::run` answers the request on a connection the caller chose by the route's lane.
 use crate::{
-    auth::{self, Auth}, context::{App, Ctx}, db::Db, http_boundary::{self as http, RawRequest, Reply, TaskRequest}, js, mutation_boundary::{self, Access, Command},
-    people::{person_row, sync_exception}, snapshot_service::{self, SnapshotService}, throughput::{is_schnitzel, throughput}, turns::{Class, class_of}, util::{ApiError, Category, MIN, Res, hmac_hex, not_found},
+    auth::{self, Auth}, checker::policy::Policy, http_internal, http_mcp, http_session_writes, context::{ApiSecrets, App, Ctx}, db::Db, http_boundary::{self as http, RawRequest, Reply, TaskRequest}, js, mutation_boundary::{self, Access, Command},
+    people::{person_row, sync_exception}, latch::Latch, snapshot_service::{self, BuiltSnapshot, Look, SnapshotService}, throughput::{is_schnitzel, throughput}, turns::{Class, class_of}, util::{ApiError, Category, Error, MIN, Res, hmac_hex, not_found},
 };
-use parking_lot::{ArcMutexGuard, Mutex, RawMutex};
+use parking_lot::Mutex;
 use regex::Regex;
-use std::{collections::{BTreeMap, HashMap}, sync::{Arc, LazyLock}};
+use std::{collections::{BTreeMap, HashMap, hash_map::Entry}, rc::Rc, sync::{Arc, LazyLock}};
 
 /// Which connection a route needs.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -104,60 +104,166 @@ impl App {
         find(method, &encoded, gate).or_else(|| if method == "HEAD" { find("GET", &encoded, gate) } else { None })
     }
 
-    /// Answers one request. `db` must match `lane(&matched)`.
+    /// Finds out what a request asks for. Needs neither its body nor the database: the rate limit of `/internal` and unknown routes end here.
+    pub fn begin(&self, matched: Option<Matched>, raw: RawRequest) -> Result<Call, Reply> {
+        let (path, query) = (http::request_path(&raw.path), js::search_params(&raw.query));
+        // The first draw of every request.
+        let request_id = format!("req_{}", crate::util::base64url(&self.host.random_bytes(9)));
+        let mut c = TaskRequest { raw, path, query, request_id, params: vec![], charged: false };
+        let route = (|| {
+            // Apply the internal rate limit before any body read, even on a route miss.
+            if c.path == "/internal" || c.path.starts_with("/internal/") {
+                take_unauth(self, &self.content.read().policy, &self.secrets.read(), self.host.now(), &c, "internal")?;
+            }
+            let Some(m) = matched else { return Err(not_found("route")) };
+            c.params = m.params;
+            if c.params.iter().any(|(_, v)| v.is_empty()) {
+                return Err(not_found("route"));
+            }
+            Ok(m.route)
+        })();
+        match route { Ok(route) => Ok(Call { c, route, signed_in: false }), Err(e) => Err(finish(&c, Err(e))) }
+    }
+
+    /// Answers one request. `db` must match its lane.
     pub fn run(self: &Arc<App>, matched: Option<Matched>, raw: RawRequest, db: Db) -> Reply {
+        match self.enter(matched, raw, db) { Ok((call, db)) => self.answer(call, db), Err(reply) => reply }
+    }
+
+    /// A request with its body, as far as `front` and `check` let it. The server takes the same steps one by one.
+    pub fn enter(self: &Arc<App>, matched: Option<Matched>, raw: RawRequest, db: Db) -> Result<(Call, Db), Reply> {
+        let mut call = self.begin(matched, raw)?;
         let ctx = self.ctx(db);
-        let (c, route) = begin(&ctx, matched, raw);
-        finish(&c, route.and_then(|r| answer(&ctx, &c, r)))
+        if let Err(e) = front_headers(self, &call).and_then(|()| front(&ctx, &mut call)).and_then(|()| check(&ctx, &mut call)) {
+            return Err(refusal(&call.c, e));
+        }
+        Ok((call, ctx.into_db().expect("only this context")))
+    }
+
+    /// Answers on a connection that matches the lane of the request, or starts over on the writer.
+    pub fn answer(self: &Arc<App>, Call { c, route, .. }: Call, db: Db) -> Reply {
+        let ctx = self.ctx(db);
+        let _current = http::Current::new(&c, route.method, route.path);
+        finish(&c, answer(&ctx, &c, route))
     }
 
     /// The same for `Lane::Try`, with a reader as `db`. When the request turns out to write, nothing has been written and the reader is
-    /// free again: then `run_again` answers it.
-    pub fn try_read(self: &Arc<App>, matched: Option<Matched>, raw: RawRequest, db: Db) -> Result<Reply, Again> {
-        let ctx = self.ctx(db);
-        let (c, route) = begin(&ctx, matched, raw);
-        let route = match route { Ok(r) => r, Err(e) => return Ok(finish(&c, Err(e))) };
-        let trying = http::Trying::new();
-        let out = answer(&ctx, &c, route);
-        drop(trying);
-        if ctx.db.write_wanted() { Err(Again { c, route }) } else { Ok(finish(&c, out)) }
+    /// free again: then `answer` it on the writer.
+    pub fn try_read(self: &Arc<App>, call: Call, db: Db) -> Result<Reply, Call> {
+        read(&self.ctx(db), call).map_err(|stopped| match stopped { Stopped::Write(call) | Stopped::Wait(call, _) => call })
     }
 
-    /// Answers the request from its start, on the writer. Its limits are charged already, and it keeps its ID.
-    pub fn run_again(self: &Arc<App>, Again { c, route }: Again, db: Db) -> Reply {
+    /// Answers a request of `Lane::Read` or `Lane::Try` on a reader, for a caller that waits for others outside: with the reader and the
+    /// thread free. `waited_out`: what it waited for has not come in time.
+    pub fn read(self: &Arc<App>, call: Call, waited_out: bool, db: Db) -> Result<Reply, Stopped> {
         let mut ctx = self.ctx(db);
-        ctx.started_over = true;
-        finish(&c, answer(&ctx, &c, route))
+        (ctx.waits_for, ctx.waited_out) = (Some(Rc::default()), waited_out);
+        read(&ctx, call)
     }
 }
 
-/// A request that ran on a reader and has to write.
-pub struct Again {
+/// A request whose route is known.
+pub struct Call {
     pub c: TaskRequest,
-    route: &'static Route,
+    pub route: &'static Route,
+    /// An MCP call with the token of a session. Known after `front`.
+    signed_in: bool,
 }
 
-/// What comes before the handler.
-fn begin(ctx: &Ctx, matched: Option<Matched>, raw: RawRequest) -> (TaskRequest, Res<&'static Route>) {
-    let (path, query) = (http::request_path(&raw.path), js::search_params(&raw.query));
-    // The first draw of every request.
-    let mut c = TaskRequest { raw, path, query, request_id: format!("req_{}", ctx.random_token(9)), params: vec![] };
-    let route = (|| {
-        // Apply the internal rate limit before any body read, even on a route miss.
-        if !c.raw.pre_admitted && (c.path == "/internal" || c.path.starts_with("/internal/")) {
-            unauth_call(ctx, &c, "internal")?;
-        }
-        let Some(m) = matched else { return Err(not_found("route")) };
-        c.params = m.params;
-        if c.params.iter().any(|(_, v)| v.is_empty()) {
-            return Err(not_found("route"));
-        }
-        Ok(m.route)
-    })();
-    (c, route)
+fn read(ctx: &Ctx, mut call: Call) -> Result<Reply, Stopped> {
+    let _current = http::Current::new(&call.c, call.route.method, call.route.path);
+    let trying = (call.route.lane != Lane::Read).then(http::Trying::new);
+    let out = answer(ctx, &call.c, call.route);
+    drop(trying);
+    let wait = ctx.waits_for.as_ref().and_then(|w| w.borrow_mut().take());
+    if wait.is_some() || (call.route.lane != Lane::Read && ctx.db.write_wanted()) {
+        // It starts over, and its limits are charged.
+        call.c.charged = true;
+        return Err(match wait { Some(latch) => Stopped::Wait(call, latch), None => Stopped::Write(call) });
+    }
+    Ok(finish(&call.c, out))
 }
 
-fn answer(ctx: &Ctx, c: &TaskRequest, route: &Route) -> Res<Reply> {
+/// Why a reader did not answer a request.
+pub enum Stopped {
+    /// It has to write.
+    Write(Call),
+    /// Somebody else makes the answer.
+    Wait(Call, Arc<Latch>),
+}
+
+// ---- before a request may cost something ---------------------------------------------------------------------------
+//
+// In TypeScript the limits and the credentials come before the body too. Here they also come before a turn at the writer, so that
+// nobody without a session or the key of `/internal` can take one. The handlers look again: what they find is decisive.
+
+/// Routes that answer 401 without a session, before anything else.
+fn needs_session(route: &Route) -> bool {
+    matches!(route.kind, Kind::Mutation(..)) || route.path.starts_with("/api/v1/missions/graveyard/") || route.path == "/api/v1/admin/controls"
+}
+fn is_mcp(route: &Route) -> bool {
+    route.path == MCP_PATH && route.method == "POST"
+}
+const MCP_PATH: &str = "/api/v1/mcp";
+
+/// Before the body, from the headers alone.
+pub fn front_headers(app: &App, call: &Call) -> Res {
+    let raw = &call.c.raw;
+    if needs_session(call.route) && !raw.has("authorization") && !raw.has("cookie") {
+        return Err(ApiError::bare(Category::Unauthenticated).into());
+    }
+    if call.route.lane == Lane::Write { http_internal::check_headers(&app.secrets.read(), app.host.now(), &call.c, call.route.path) } else { Ok(()) }
+}
+
+/// Whether `front` has something to do.
+pub fn has_front(route: &Route) -> bool {
+    needs_session(route) || is_mcp(route)
+}
+
+/// Before the body, with a reader.
+pub fn front(ctx: &Ctx, call: &mut Call) -> Res {
+    let _current = http::Current::new(&call.c, call.route.method, call.route.path);
+    let c = &mut call.c;
+    let authorization = c.header("authorization");
+    if needs_session(call.route) && http::attempt(auth::authenticate(ctx, authorization.as_deref(), c.header("cookie").as_deref()))?.is_none() {
+        return Err(ApiError::bare(Category::Unauthenticated).into());
+    }
+    if is_mcp(call.route) {
+        http::attempt(http_mcp::limits(ctx, c))?;
+        c.charged = true;
+        call.signed_in = authorization.is_some() && http::attempt(auth::authenticate(ctx, authorization.as_deref(), None))?.is_some();
+    }
+    Ok(())
+}
+
+/// Whether `check` has something to do.
+pub fn has_check(route: &Route) -> bool {
+    route.lane == Lane::Write && (http_internal::is_signed(route.path) || http_session_writes::is_limited(route.path))
+}
+
+/// After the body and before a turn at the writer, with a reader.
+pub fn check(ctx: &Ctx, call: &mut Call) -> Res {
+    if !has_check(call.route) {
+        return Ok(());
+    }
+    let _current = http::Current::new(&call.c, call.route.method, call.route.path);
+    if http_internal::is_signed(call.route.path) {
+        return http_internal::check_signature(ctx, &call.c, call.route.path);
+    }
+    http_session_writes::limits(ctx, &call.c, call.route.path)?;
+    call.c.charged = true;
+    Ok(())
+}
+
+/// The answer to a request that never reaches its handler, in the form of its route.
+pub fn refusal(c: &TaskRequest, e: Error) -> Reply {
+    match e {
+        Error::Api(e) if c.raw.method == "POST" && c.path == MCP_PATH => http::response_headers(c, http_mcp::rpc_error(e.status, -32000, &e.message(), e.retry_after)),
+        e => finish(c, Err(e)),
+    }
+}
+
+fn answer(ctx: &Ctx, c: &TaskRequest, route: &'static Route) -> Res<Reply> {
     match route.kind {
         Kind::Plain(handler) => handler(ctx, c),
         Kind::Cached(handler) => snapshot_cache(ctx, c, handler),
@@ -177,53 +283,18 @@ fn finish(c: &TaskRequest, out: Res<Reply>) -> Reply {
     reply
 }
 
-/// The lane of a request: `Read`, `Write` or `Try`. One without a route only needs the 404.
-pub fn lane(app: &App, m: &Option<Matched>, raw: &RawRequest) -> Lane {
-    let Some(m) = m else { return Lane::Read };
-    let has = |name: &str| raw.headers.iter().any(|(k, _)| k == name);
-    // Only `ask_question` and `report_bug` write to SQLite, and both require a bearer token.
-    // Anonymous MCP calls never write; authenticated read tools fall back to the writer only if standing writes an audit.
-    if m.route.path == "/api/v1/mcp" {
-        if !has("authorization") {
-            return Lane::Read;
-        }
-        return if crate::mcp::tools::is_write_mcp_call(&raw.body) { Lane::Write } else { Lane::Try };
-    }
-    match m.route.lane {
+/// The lane of a request after `front`: `Read`, `Write` or `Try`.
+pub fn lane(app: &App, call: &Call) -> Lane {
+    let raw = &call.c.raw;
+    match call.route.lane {
+        // Two tools write, for signed-in callers only.
+        _ if is_mcp(call.route) => if !call.signed_in { Lane::Read } else if crate::mcp::tools::is_write_call(&raw.body) { Lane::Write } else { Lane::Try },
         // Built beside the requests, the snapshot takes its own connections.
-        _ if m.route.path == SNAPSHOT_PATH && app.snapshots.get().is_some() => Lane::Read,
-        Lane::Caller if has("authorization") || has("cookie") => Lane::Try,
+        _ if call.route.path == SNAPSHOT_PATH && app.snapshots.get().is_some() => Lane::Read,
+        Lane::Caller if raw.has("authorization") || raw.has("cookie") => Lane::Try,
         Lane::Caller => Lane::Read,
         lane => lane,
     }
-}
-
-pub fn is_snapshot_route(m: &Option<Matched>) -> bool {
-    m.as_ref().is_some_and(|m| m.route.path == SNAPSHOT_PATH)
-}
-
-/// Whether this route requires a session credential (Bearer or `__Host-shrincs_session`) before reading its body.
-pub fn requires_session_before_body(m: &Option<Matched>) -> bool {
-    let Some(m) = m else { return false };
-    matches!(m.route.kind, Kind::Mutation(..)) || m.route.path.starts_with("/api/v1/missions/graveyard/")
-}
-
-/// Returns the cache key if this request uses the 15 s response cache (excluding `/api/v1/snapshot`, `include_grace=1`, and single-lease detail).
-pub fn coalesced_cache_key(m: &Option<Matched>, raw: &RawRequest) -> Option<String> {
-    let m = m.as_ref()?;
-    if !matches!(m.route.kind, Kind::Cached(_)) || m.route.path == SNAPSHOT_PATH {
-        return None;
-    }
-    let path = http::request_path(&raw.path);
-    if http::is_lease_detail_path(&path) {
-        return None;
-    }
-    let query = js::search_params(&raw.query);
-    if path == "/api/v1/leases" && query.iter().find(|(k, _)| k == "include_grace").map(|(_, v)| v.as_str()) == Some("1") {
-        return None;
-    }
-    let c = TaskRequest { raw: RawRequest::default(), path, query, request_id: String::new(), params: vec![] };
-    Some(cache_key(&c))
 }
 const SNAPSHOT_PATH: &str = "/api/v1/snapshot";
 
@@ -252,17 +323,14 @@ fn normalize_addr(raw: &str) -> String {
 
 /// Keyed hash of the caller's address (REQ-1318). Key on the LAST X-Forwarded-For hop: CloudFront appends the real viewer
 /// address to it, and every earlier hop is viewer-controlled.
-pub fn addr_key_app(app: &App, forwarded_for: Option<&str>) -> String {
+pub fn addr_key_of(secrets: &ApiSecrets, forwarded_for: Option<&str>) -> String {
     let last = forwarded_for.unwrap_or("").split(',').map(js::trim).rfind(|s| !s.is_empty()).unwrap_or("unknown").to_owned();
-    let mut h = hmac_hex(&app.secrets.read().address_hash_key, normalize_addr(&last));
+    let mut h = hmac_hex(&secrets.address_hash_key, normalize_addr(&last));
     h.truncate(32);
     h
 }
-pub fn addr_key_of(ctx: &Ctx, forwarded_for: Option<&str>) -> String {
-    addr_key_app(&ctx.app, forwarded_for)
-}
 pub fn addr_key(ctx: &Ctx, c: &TaskRequest) -> String {
-    addr_key_of(ctx, c.header("x-forwarded-for").as_deref())
+    addr_key_of(&ctx.secrets, c.header("x-forwarded-for").as_deref())
 }
 
 pub fn require_auth(ctx: &Ctx, c: &TaskRequest) -> Res<Auth> {
@@ -308,7 +376,7 @@ pub fn is_schnitzel_bearer(ctx: &Ctx, authorization: Option<&str>) -> Res<bool> 
 }
 
 pub fn public_read(ctx: &Ctx, c: &TaskRequest) -> Res {
-    if ctx.started_over || c.raw.pre_admitted {
+    if c.charged {
         return Ok(());
     }
     if is_schnitzel_bearer(ctx, c.header("authorization").as_deref())? {
@@ -318,43 +386,14 @@ pub fn public_read(ctx: &Ctx, c: &TaskRequest) -> Res {
     ctx.app.ip_limiter.lock().take(&format!("read:{}", addr_key(ctx, c)), burst, per_min / 60_000.0, ctx.now(), "public-reads")
 }
 
-/// Unauthenticated public read limit without needing a DB connection (for anonymous requests).
-pub fn public_read_app(app: &App, forwarded_for: Option<&str>) -> Res {
-    let policy = app.content.read().policy.clone();
-    let (burst, per_min) = (policy.rate("public_burst", 30.0), policy.rate("public_reads_per_minute", 120.0));
-    app.ip_limiter.lock().take(&format!("read:{}", addr_key_app(app, forwarded_for)), burst, per_min / 60_000.0, app.host.now(), "public-reads")
-}
-
-/// Unauthenticated MCP admission (`public_read` + per-address `mcp` bucket) without needing a DB connection.
-pub fn mcp_anon_admit_app(app: &App, forwarded_for: Option<&str>) -> Res {
-    public_read_app(app, forwarded_for)?;
-    let policy = app.content.read().policy.clone();
-    let per_min = policy.rate("mcp_calls_per_minute_per_address", 60.0);
-    app.ip_limiter.lock().take(&format!("mcp:{}", addr_key_app(app, forwarded_for)), policy.rate("mcp_burst", 20.0), per_min / 60_000.0, app.host.now(), "mcp-calls-per-address")
-}
-
 /// Unauthenticated routes outside `public_read` (OAuth start, HMAC-gated internal calls): per-address bucket.
 pub fn unauth_call(ctx: &Ctx, c: &TaskRequest, kind: &str) -> Res {
-    let per_min = ctx.policy.rate(&format!("{kind}_per_minute_per_address"), 60.0);
-    let reason = format!("{}-per-address", kind.replace('_', "-"));
-    ctx.app.ip_limiter.lock().take(&format!("{kind}:{}", addr_key(ctx, c)), per_min, per_min / 60_000.0, ctx.now(), &reason)
+    if c.charged { Ok(()) } else { take_unauth(&ctx.app, &ctx.policy, &ctx.secrets, ctx.now(), c, kind) }
 }
-
-/// Same per-address bucket without needing a DB connection (checked before reading request bodies).
-pub fn unauth_call_app(app: &App, forwarded_for: Option<&str>, kind: &str) -> Res {
-    let policy = app.content.read().policy.clone();
+fn take_unauth(app: &App, policy: &Policy, secrets: &ApiSecrets, now: i64, c: &TaskRequest, kind: &str) -> Res {
     let per_min = policy.rate(&format!("{kind}_per_minute_per_address"), 60.0);
     let reason = format!("{}-per-address", kind.replace('_', "-"));
-    app.ip_limiter.lock().take(&format!("{kind}:{}", addr_key_app(app, forwarded_for)), per_min, per_min / 60_000.0, app.host.now(), &reason)
-}
-
-/// Serves a fresh cached response directly without acquiring a SQLite connection.
-pub fn cached_hit_app(app: &App, key: &str) -> Option<Reply> {
-    app.cache.lock().get(key, app.host.now()).map(|(status, body, remaining)| {
-        share_large_body(Reply {
-            status, headers: vec![("content-type".into(), "application/json".into()), ("cache-control".into(), format!("public, max-age={}", remaining.div_euclid(1000)))], body, encoded: false,
-        })
-    })
+    app.ip_limiter.lock().take(&format!("{kind}:{}", addr_key_of(secrets, c.header("x-forwarded-for").as_deref())), per_min, per_min / 60_000.0, now, &reason)
 }
 
 // ---- the 15 s cache of public reads (REQ-604) ------------------------------------------------------------------------
@@ -375,7 +414,8 @@ pub fn cache_key(c: &TaskRequest) -> String {
         "/api/v1/tasks" => &["claimable", "kind", "state", "limit", "cursor"],
         "/api/v1/audit" => &["after", "limit", "object", "op"],
         "/api/v1/misalignments" => &["state"],
-        "/api/v1/follow-ups" => &["limit", "offset"],
+        "/api/v1/follow-ups" => &["limit", "offset", "target"],
+        "/api/v1/questions" => &["target"],
         _ => &[],
     };
     let parts: Vec<String> = allowed.iter().filter_map(|p| {
@@ -391,7 +431,7 @@ pub fn cache_key(c: &TaskRequest) -> String {
     if parts.is_empty() { c.path.clone() } else { format!("{}?{}", c.path, parts.join("&")) }
 }
 
-struct Entry {
+struct Stored {
     at: i64,
     bytes: usize,
     used: u64,
@@ -402,7 +442,7 @@ struct Entry {
 /// Bounded LRU cache with entry count, byte budget, and expired-entry sweeping.
 #[derive(Default)]
 pub struct SnapshotCache {
-    entries: HashMap<String, Entry>,
+    entries: HashMap<String, Stored>,
     order: BTreeMap<u64, String>,
     total: usize,
     uses: u64,
@@ -410,13 +450,13 @@ pub struct SnapshotCache {
 }
 
 impl SnapshotCache {
-    fn remove(&mut self, key: &str) -> Option<Entry> {
+    fn remove(&mut self, key: &str) -> Option<Stored> {
         let e = self.entries.remove(key)?;
         self.order.remove(&e.used);
         self.total -= e.bytes;
         Some(e)
     }
-    fn insert(&mut self, key: &str, mut e: Entry) {
+    fn insert(&mut self, key: &str, mut e: Stored) {
         self.uses += 1;
         e.used = self.uses;
         self.total += e.bytes;
@@ -427,9 +467,6 @@ impl SnapshotCache {
         self.pruned_at = Some(now);
         let stale: Vec<String> = self.entries.iter().filter(|(_, e)| now - e.at >= CACHE_MS).map(|(k, _)| k.clone()).collect();
         stale.iter().for_each(|k| drop(self.remove(k)));
-    }
-    pub fn is_fresh(&self, key: &str, now: i64) -> bool {
-        self.entries.get(key).is_some_and(|e| CACHE_MS - (now - e.at) > 0)
     }
     /// The stored reply and how long it stays fresh.
     fn get(&mut self, key: &str, now: i64) -> Option<(u16, Arc<[u8]>, i64)> {
@@ -457,37 +494,29 @@ impl SnapshotCache {
             let Some(oldest) = self.order.values().next().cloned() else { break };
             self.remove(&oldest);
         }
-        self.insert(key, Entry { at: now, bytes, used: 0, status, body });
+        self.insert(key, Stored { at: now, bytes, used: 0, status, body });
     }
 }
 
-/// The answers that are being made, by key. An explicit `users` counter ensures deterministic removal without `Arc::strong_count` races.
-struct FlightEntry {
-    lock: Arc<Mutex<()>>,
-    users: usize,
-}
+/// The answers that are being made, by key.
 #[derive(Default)]
-struct Flights(Mutex<HashMap<String, FlightEntry>>);
+struct Flights(Mutex<HashMap<String, Arc<Latch>>>);
 
-struct FlightUser<'a> {
+struct Landing<'a> {
     flights: &'a Flights,
     key: &'a str,
 }
-impl Drop for FlightUser<'_> {
+impl Drop for Landing<'_> {
     fn drop(&mut self) {
-        let mut all = self.flights.0.lock();
-        if let Some(e) = all.get_mut(self.key) {
-            e.users -= 1;
-            if e.users == 0 {
-                all.remove(self.key);
-            }
+        if let Some(latch) = self.flights.0.lock().remove(self.key) {
+            latch.open();
         }
     }
 }
 
-struct Landing<'a> {
-    _turn: ArcMutexGuard<RawMutex, ()>,
-    _user: FlightUser<'a>,
+/// For a request that has waited long enough for an answer that others make.
+fn still_building() -> ApiError {
+    ApiError::new(Category::Unavailable, "still-building").retry(5.0)
 }
 
 const SHARED_BODY_MIN_BYTES: usize = 1 << 20;
@@ -510,11 +539,19 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
         return handler(ctx, c);
     }
     if c.path == SNAPSHOT_PATH && ctx.app.snapshots.get().is_some() {
-        // A build takes one of the connections, perhaps this one.
-        if let Some(s) = ctx.db.released(|| Ok(SnapshotService::get(&ctx.app)))? {
-            return Ok(snapshot_service::reply(&s, c.header("accept-encoding").as_deref(), ctx.now()));
+        let body = |s: &BuiltSnapshot| Ok(snapshot_service::reply(s, c.header("accept-encoding").as_deref(), ctx.now()));
+        let mut waited = c.charged;
+        loop {
+            match SnapshotService::look(&ctx.app, waited) {
+                Look::Body(s) => return body(&s),
+                Look::Building(_, good) if ctx.waited_out => return good.map_or_else(|| Err(still_building().into()), |s| body(&s)),
+                // A build takes one of the connections, perhaps this one.
+                Look::Building(latch, _) => ctx.wait_for(latch)?,
+                // No build and nothing to serve: build it here, as without the service.
+                Look::Failed => break,
+            }
+            waited = true;
         }
-        // No build and nothing to serve: build it here, as without the service.
     }
     let key = cache_key(c);
     let reply = |status, body: Arc<[u8]>, age: i64| share_large_body(Reply {
@@ -527,30 +564,29 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
     // `inFlightSnapshots`: one request makes the answer and the others wait for it, without the database. Each answer would take
     // the time and memory of the first again, and the largest has more than 100 MB.
     let flights = ctx.app.state.get(Flights::default);
-    let flight = {
-        let mut all = flights.0.lock();
-        let entry = all.entry(key.clone()).or_insert_with(|| FlightEntry { lock: Arc::new(Mutex::new(())), users: 0 });
-        entry.users += 1;
-        entry.lock.clone()
-    };
-    let user = FlightUser { flights: &flights, key: &key };
-    let (turn, waited) = match flight.try_lock_arc() {
-        Some(turn) => (turn, false),
-        None => (ctx.db.released(|| Ok(flight.lock_arc()))?, true),
-    };
-    let _landing = Landing { _turn: turn, _user: user };
+    loop {
+        let latch = match flights.0.lock().entry(key.clone()) {
+            Entry::Occupied(flight) => flight.get().clone(),
+            Entry::Vacant(none) => { none.insert(Arc::default()); break }
+        };
+        if ctx.waited_out {
+            return Err(still_building().into());
+        }
+        ctx.wait_for(latch)?;
+        if let Some(r) = hit() {
+            return Ok(r);
+        }
+    }
+    let _landing = Landing { flights: &flights, key: &key };
     if let Some(r) = hit() {
         return Ok(r);
     }
-    // Re-align DB snapshot and `Content` if this reader released SQLite while waiting on another flight.
-    let refreshed;
-    let run_ctx = if waited { refreshed = ctx.refresh_read(); &refreshed } else { ctx };
-    let r = handler(run_ctx, c)?;
+    let r = handler(ctx, c)?;
     // Cache only the encoded JSON, never the per-request headers.
     if !r.encoded {
         return Ok(r);
     }
-    run_ctx.app.cache.lock().set(&key, r.status, r.body.clone(), run_ctx.now());
+    ctx.app.cache.lock().set(&key, r.status, r.body.clone(), ctx.now());
     Ok(reply(r.status, r.body, CACHE_MS / 1000))
 }
 
@@ -558,17 +594,13 @@ fn snapshot_cache(ctx: &Ctx, c: &TaskRequest, handler: Handler) -> Res<Reply> {
 const HEALTHZ_BURST: f64 = 20.0;
 const HEALTHZ_PER_MINUTE: f64 = 60.0;
 
-/// Whether a `/healthz` probe from this address is within its rate (does not require a DB connection).
-pub fn healthz_allowed_app(app: &App, forwarded_for: Option<&str>) -> bool {
-    let Some(xff) = forwarded_for.filter(|x| !x.is_empty()) else { return true };
-    let key = format!("healthz:{}", addr_key_app(app, Some(xff)));
-    app.ip_limiter.lock().take(&key, HEALTHZ_BURST, HEALTHZ_PER_MINUTE / MIN as f64, app.host.now(), "healthz").is_ok()
-}
-
 /// Whether a `/healthz` probe from this address is within its rate. A probe with no `X-Forwarded-For` did not come through
 /// the CDN (the host's own check) and is never limited.
-pub fn healthz_allowed(ctx: &Ctx, forwarded_for: Option<&str>) -> bool {
-    healthz_allowed_app(&ctx.app, forwarded_for)
+/// Needs no connection: a probe above its rate must not wait for one.
+pub fn healthz_allowed(app: &App, forwarded_for: Option<&str>) -> bool {
+    let Some(xff) = forwarded_for.filter(|x| !x.is_empty()) else { return true };
+    let key = format!("healthz:{}", addr_key_of(&app.secrets.read(), Some(xff)));
+    app.ip_limiter.lock().take(&key, HEALTHZ_BURST, HEALTHZ_PER_MINUTE / MIN as f64, app.host.now(), "healthz").is_ok()
 }
 
 #[cfg(test)]
@@ -629,8 +661,8 @@ mod tests {
             std::thread::scope(|s| for n in 0..20 {
                 let (app, reader) = (&app, &readers[n % 2]);
                 s.spawn(move || {
-                    let raw = RawRequest { method: "GET".into(), path: "/api/v1/status".into(), query: String::new(), headers: vec![("x-forwarded-for".into(), format!("10.0.{round}.{n}"))], body: vec![], ..Default::default() };
-                    let c = TaskRequest { path: raw.path.clone(), raw, query: vec![], request_id: String::new(), params: vec![] };
+                    let raw = RawRequest { method: "GET".into(), path: "/api/v1/status".into(), query: String::new(), headers: vec![("x-forwarded-for".into(), format!("10.0.{round}.{n}"))], body: vec![] };
+                    let c = TaskRequest { path: raw.path.clone(), raw, query: vec![], request_id: String::new(), params: vec![], charged: false };
                     let r = snapshot_cache(&app.ctx(Db::hold_reader(reader)), &c, slow).unwrap();
                     assert_eq!(*r.body, *format!("{{\"made\":{round}}}").as_bytes());
                 });
@@ -638,6 +670,11 @@ mod tests {
             assert_eq!((MADE.load(SeqCst), app.state.get(Flights::default).0.lock().len()), (round + 1, 0));
             NOW.fetch_add(CACHE_MS, SeqCst);
         }
+        // In the server, whoever waits for the answer of another lets go of its reader.
+        app.state.get(Flights::default).0.lock().insert("/api/v1/status".into(), Arc::default());
+        let raw = RawRequest { method: "GET".into(), path: "/api/v1/status".into(), query: String::new(), headers: vec![("x-forwarded-for".into(), "10.0.9.9".into())], body: vec![] };
+        let Ok(call) = app.begin(app.route("GET", "/api/v1/status"), raw) else { panic!("a route") };
+        assert!(matches!(app.read(call, false, Db::hold_reader(&readers[0])), Err(Stopped::Wait(..))) && !readers[0].is_locked());
         for end in ["", "-wal", "-shm"] { let _ = std::fs::remove_file(format!("{}{end}", file.display())); }
     }
 

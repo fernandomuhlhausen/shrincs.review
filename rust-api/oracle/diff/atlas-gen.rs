@@ -16,11 +16,11 @@ impl Outbound for H {
 fn record(r: &LiveRecordFact) -> Value {
     let mut v = json!({
         "amnesty_promoted_to": r.amnesty_promoted_to, "assumptions": r.assumptions, "authors": r.authors, "baseline": r.baseline, "boundary_tested": r.boundary_tested, "boundary_truncated_fields": r.boundary_truncated_fields, "created": r.created, "evidence_summary": r.evidence_summary, "finding_type": r.finding_type,
-        "id": r.id, "kind": r.kind, "parent_task": r.parent_task, "path": r.path, "pin_hint": r.pin_hint, "pin_paths": r.pin_paths, "pin_refs": r.pinned.as_ref().and_then(|p| p.get("pins").cloned().or_else(|| (r.kind != "finding" && r.kind != "graveyard").then(|| json!([])))), "reproduction": r.reproduction, "severity": r.severity,
+        "id": r.id, "kind": r.kind, "misalignment_origin": r.misalignment_origin, "parent_task": r.parent_task, "path": r.path, "pin_hint": r.pin_hint, "pin_paths": r.pin_paths, "pin_refs": r.pinned.as_ref().and_then(|p| p.get("pins").cloned().or_else(|| (r.kind != "finding" && r.kind != "graveyard").then(|| json!([])))), "reproduction": r.reproduction, "severity": r.severity,
         "sha256": r.sha256, "state": r.state, "stratum": r.stratum, "sublayer": r.sublayer, "summary": r.summary, "targets": r.targets, "title": r.title,
     });
     let o = v.as_object_mut().unwrap();
-    for k in ["assumptions", "finding_type", "path", "pin_paths", "baseline", "boundary_truncated_fields", "evidence_summary"] { if o[k].is_null() { o.shift_remove(k); } }
+    for k in ["misalignment_origin", "assumptions", "finding_type", "path", "pin_paths", "baseline", "boundary_truncated_fields", "evidence_summary"] { if o[k].is_null() { o.shift_remove(k); } }
     // `pins: null` in a record stays null.
     if o["pin_refs"].is_null() && r.pinned.as_ref().is_none_or(|p| p.get("pins").is_none()) { o.shift_remove("pin_refs"); }
     if r.kind != "graveyard" { o.shift_remove("boundary_tested"); }
@@ -93,6 +93,7 @@ fn main() {
             "reserved": plan_digest_shards(&a, &reservations).unwrap(), "webs_live": webs_live, "synthetic": synthetic,
             "current": a.topics.values().map(|t| is_current_topic(t, &a.records)).collect::<Vec<_>>(),
             "previews": a.records.values().map(|r| research_source_preview(&ctx, &a, r, "b0unda4z")).collect::<Vec<_>>(),
+            "companies": (["claude", "Opus", "gpt-6", "codex", "o1-mini", "foo-o4", "fooo4", "gemini", "antigravity", "deepseek-v4", "grok", "muse", "glm-5", "z.ai", "qoder", "k3.1", "ergo", "minimax", "nvidia/nemotron", "hy4", "mistral", " ", "İ", "other"].map(shrincs_api::checker::model::normalize_model_company)),
             "methods": repo.tasks.iter().enumerate().map(|(i, t)| research_method(kinds[(n + i) % kinds.len()], &t.strings("targets"))).collect::<Vec<_>>(),
             "webs": webs, "trees": trees,
         });

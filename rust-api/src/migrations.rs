@@ -1,9 +1,4 @@
 //! Copied from `MIGRATIONS` in api/src/db.ts at the ported commit. Do not edit by hand.
-
-/// Exact digest of `MIGRATIONS`, embedded so `scripts/package/host.ts` refuses both missing and extra migrations.
-#[used]
-pub static MIGRATIONS_MARKER: &[u8] = concat!("SHRINCS_MIGRATIONS_SHA256=", env!("SHRINCS_MIGRATIONS_SHA256")).as_bytes();
-
 pub const MIGRATIONS: &[&str] = &[
   // 1: core schema
   r#"

@@ -1,8 +1,8 @@
 //! Quotation limits (REQ-314, REQ-1106, 02 §3.3, policy/quotes.yaml). Mirrors checker/src/lint-quotes.ts.
 //! A quote is a Markdown blockquote (or fenced code block) followed immediately by a Template A or B attribution.
-use super::issues::{Issue, err, flag};
+use super::{issues::{Issue, err, flag}, schema::has_key};
 use crate::{js::{self, Folded}, util::strings};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -15,6 +15,8 @@ pub struct Quote {
     pub template: char,
     /// As resolved: pin license, or the license named in Template A, or CC-BY-4.0.
     pub license: String,
+    /// Whether a pin record decided the license.
+    pub pinned: bool,
     pub class_name: String,
 }
 
@@ -37,22 +39,48 @@ fn attribution_template(text: &str) -> Option<char> {
     }
 }
 
-/// `pins`: their front matter.
-fn resolve_license(attr: &str, template: char, pins: &[&Value]) -> String {
-    static SHA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)[0-9a-f]{7,64}(?-u:\b)").unwrap());
-    if template == 'B' {
-        return "CC-BY-4.0".into();
+/// The upstream paths a Template A attribution names: the backticked path after the commit and the permalink's
+/// `/blob/<commit>/<path>`. Both are returned so that a quote naming two different files is judged by both.
+fn quoted_paths(attr: &str) -> IndexSet<String> {
+    static TICKS: LazyLock<Regex> = LazyLock::new(|| Regex::new("`([^`]+)`").unwrap());
+    static COMMIT: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[0-9a-f]{7,64}$").unwrap());
+    static BLOB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/blob/[0-9a-f]{7,64}/([^\t-\r \x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}#?<>)\]]+)").unwrap());
+    let mut out = IndexSet::new();
+    // Template A: `owner/repo`, `commit`, `path`, `lines`.
+    let ticks: Vec<&str> = TICKS.captures_iter(attr).take(3).map(|m| m.get(1).unwrap().as_str()).collect();
+    if let [_, commit, path] = ticks[..] && COMMIT.is_match(commit) {
+        out.insert(js::trim(path).to_owned());
     }
-    let attr_text = attr.replace('`', " ");
-    if let Some(sha) = SHA.find(&attr_text).map(|m| m.as_str())
-        && let Some(pin) = pins.iter().find(|p| p.get("commit").and_then(Value::as_str).is_some_and(|c| c.starts_with(sha)))
-    {
-        return js::string_of(pin.get("license"));
+    for m in BLOB.captures_iter(attr) {
+        let raw = m[1].trim_end_matches(['.', ',', ';', ':']);
+        out.insert(js::decode_uri_component(raw).unwrap_or_else(|| raw.to_owned()));
     }
-    stated_license(attr).filter(|s| !s.is_empty() && !s.to_ascii_lowercase().contains("no license")).unwrap_or_else(|| "none".into())
+    out.shift_remove("");
+    out
 }
 
-/// Same result as `/Licensed as stated in that document:\s*`?([^`.]+?)`?\s*(?:\.|$)/i`, in linear time.
+/// The license, and whether a pin record gives it. `pins`: their front matter.
+fn resolve_license(attr: &str, template: char, pins: &[&Value]) -> (String, bool) {
+    static SHA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)[0-9a-f]{7,64}(?-u:\b)").unwrap());
+    if template == 'B' {
+        return ("CC-BY-4.0".into(), false);
+    }
+    let attr_text = attr.replace('`', " ");
+    let sha = SHA.find(&attr_text).map(|m| m.as_str());
+    let matches: Vec<&&Value> = pins.iter().filter(|p| sha.is_some_and(|sha| p.get("commit").and_then(Value::as_str).is_some_and(|c| c.starts_with(sha)))).collect();
+    if let Some(first) = matches.first() {
+        // Several pins can share a commit (one per file group): judge the quote by the pin that lists the quoted file. A pin
+        // with license_paths licenses only those files; any other file, or a quote that names none, is unlicensed.
+        let files = quoted_paths(attr);
+        let lists = |p: &Value| !files.is_empty() && files.iter().all(|f| has_key(p.get("paths").unwrap_or(&Value::Null), f));
+        let pin = matches.iter().find(|p| lists(p)).unwrap_or(first);
+        let covered = pin.get("license_paths").is_none_or(|l| !files.is_empty() && files.iter().all(|f| l.as_array().is_some_and(|l| l.iter().any(|x| x == f))));
+        return (if covered { js::string_of(pin.get("license")) } else { "none".into() }, true);
+    }
+    (stated_license(attr).filter(|s| !s.is_empty() && !s.to_ascii_lowercase().contains("no license")).unwrap_or_else(|| "none".into()), false)
+}
+
+/// The value after "Licensed as stated in that document:", up to a backtick or a sentence-ending full stop.
 pub fn stated_license(attr: &str) -> Option<String> {
     const PREFIX: &str = "licensed as stated in that document:";
     const MAX: usize = 512;
@@ -61,7 +89,9 @@ pub fn stated_license(attr: &str) -> Option<String> {
         let rest = js::slice(&attr[at + PREFIX.len()..], 0, MAX).into_owned();
         let rest = rest.trim_start_matches(js::is_space);
         let rest = rest.strip_prefix('`').unwrap_or(rest);
-        let (value, after) = rest.split_at(rest.find(['`', '.']).unwrap_or(rest.len()));
+        // A full stop ends the value only at the end of a sentence, so "CC0-1.0 OR MIT" keeps its version number.
+        let ends = |(i, c): &(usize, char)| *c == '`' || (*c == '.' && rest[i + 1..].chars().next().is_none_or(js::is_space));
+        let (value, after) = rest.split_at(rest.char_indices().find(ends).map_or(rest.len(), |(i, _)| i));
         let after = after.strip_prefix('`').unwrap_or(after).trim_start_matches(js::is_space);
         (!value.is_empty() && (after.is_empty() || after.starts_with('.'))).then(|| js::trim(value).to_owned())
     })
@@ -172,8 +202,12 @@ pub fn find_quotes(body: &str, pins: &[&Value], policy: &Value) -> (Vec<Quote>, 
             continue;
         };
         let template = attribution_template(&attr).unwrap_or('A');
-        let license = resolve_license(&attr, template, pins);
-        quotes.push(Quote { line: b.start + 1, words, template, class_name: class_for(&license, policy), license });
+        let (license, pinned) = resolve_license(&attr, template, pins);
+        // The class comes from a maintainer-written pin record, never from a licence the attribution merely states: an
+        // unpinned Template A quote is held to the unlicensed limits whatever licence it claims (owner decision 2026-12-16,
+        // PR 50295 review). Template B (CC BY 4.0) is restricted either way.
+        let class_name = class_for(if pinned || template == 'B' { &license } else { "none" }, policy);
+        quotes.push(Quote { line: b.start + 1, words, template, class_name, license, pinned });
     }
     (quotes, unattributed)
 }
@@ -187,7 +221,12 @@ pub fn lint_quotes(body: &str, path: &str, pins: &[&Value], policy: &Value) -> V
     for q in &quotes {
         let Some((name, per_quote, per_node, _)) = classes.iter().find(|c| c.0 == q.class_name) else { continue };
         if q.words as f64 > *per_quote {
-            out.push(err(path, "quote.too-long", format!("line {}: quotation of {} words exceeds {} for {} material (REQ-314)", q.line, q.words, js::number_text(*per_quote), q.license)));
+            let unpinned = if !q.pinned && q.template == 'A' && class_for(&q.license, policy) != q.class_name {
+                "; the quoted commit matches no pin record, so its stated licence does not count: cite a pinned commit to quote more"
+            } else {
+                ""
+            };
+            out.push(err(path, "quote.too-long", format!("line {}: quotation of {} words exceeds {} for {} material{unpinned} (REQ-314)", q.line, q.words, js::number_text(*per_quote), q.license)));
         }
         if q.license == "CC-BY-4.0" && q.template != 'B' {
             out.push(err(path, "quote.template", format!("line {}: CC BY 4.0 material needs Template B", q.line)));

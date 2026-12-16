@@ -642,26 +642,32 @@ fn boot_uses_synced_content_only_when_it_is_newer() {
     assert_eq!(write(release("2026-12-14T15:24:00Z"), synced), "release");
 }
 
-/// With min_gap = 0, handing off queued work when a run finishes happens atomically under the state lock so a newer
-/// non-ancestral commit does not get overwritten out of order.
-#[tokio::test(flavor = "multi_thread")]
-async fn queued_handoff_is_atomic_with_zero_gap() {
-    let s = setup();
-    let d = "dddddddddddddddddddddddddddddddddddddddd";
-    s.f.head(B, DATE);
-    s.f.tar(B, tarball(Some("TASK-000102"), B));
-    s.f.tar(C, tarball(Some("TASK-000103"), C));
-    s.f.tar(d, tarball(Some("TASK-000104"), d));
-    // Force-push history: D does NOT contain C.
-    *s.f.contained.lock().unwrap() = Some(vec![]);
-    let hold_b = Stub::hold(&s.f.hold_tar);
-    let run_b = s.sync.sync(Some(B.into()));
-    wait(|| s.f.calls.lock().unwrap().iter().any(|c| c == &format!("tarball {B}"))).await;
-    // Queue C behind B, then replace with newer D while B runs.
-    let _ = s.sync.trigger(Some(C.into()));
-    let _ = s.sync.trigger(Some(d.into()));
-    hold_b.notify_one();
-    assert_eq!(run_b.await.status(), "imported");
-    wait(|| s.sync.current_sha().as_deref() == Some(d)).await;
-    assert_eq!(s.sync.current_sha().as_deref(), Some(d));
+/// B waits behind another sync, and main is pushed to C, which does not contain B, at the moment that one ends. C was pushed last: it stays, whoever
+/// gets to run first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_waits_runs_before_what_comes_later() {
+    let first = "d".repeat(40); // The content at the start is that of A.
+    let (a, b, c) = (tarball(Some("TASK-000901"), &first), tarball(Some("TASK-000902"), B), tarball(Some("TASK-000903"), C));
+    for round in 0..40 {
+        let t = setup();
+        for (sha, tar) in [(first.as_str(), &a), (B, &b), (C, &c)] { t.f.tar(sha, tar.clone()) }
+        *t.f.contained.lock().unwrap() = Some(vec![]);
+        let go = Stub::hold(&t.f.hold_tar);
+        t.sync.trigger(Some(first.clone()));
+        wait(|| t.f.calls.lock().unwrap().iter().any(|c| c.starts_with("tarball"))).await;
+        t.sync.trigger(Some(B.into()));
+        // The push comes from a thread of its own: in the moment in which nothing seems to run, or once B runs.
+        let (sync, f) = (t.sync.clone(), t.f.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let push = std::thread::spawn(move || {
+            let _runtime = runtime.enter();
+            let begun = || f.calls.lock().unwrap().contains(&format!("commit {B}"));
+            'wait: while !begun() { for _ in 0..2000 { if !sync.is_busy() { break 'wait } } }
+            sync.trigger(Some(C.into()));
+        });
+        go.notify_one();
+        let mut n = 0;
+        while !(push.is_finished() && !t.sync.is_busy()) { n += 1; assert!(n < 1500, "round {round}: {} {:?} {:?} {:?}", push.is_finished(), t.f.calls.lock().unwrap(), t.f.settled.lock().unwrap(), t.lines()); tokio::time::sleep(Duration::from_millis(5)).await }
+        assert_eq!(t.sync.current_sha().as_deref(), Some(C), "round {round}: {:?}", t.f.calls.lock().unwrap());
+    }
 }

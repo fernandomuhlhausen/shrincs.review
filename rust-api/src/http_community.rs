@@ -53,11 +53,23 @@ fn follow_up_page(c: &TaskRequest) -> Result<Option<(usize, usize)>, String> {
     Ok(Some((offset as usize, limit as usize)))
 }
 
+/// Optional `target` filter; absent or empty keeps the full list. A record or graph node ID, up to 126 characters: the longest
+/// target a question may name (`TARGET_RE` of questions.rs).
+fn target_filter(c: &TaskRequest) -> Result<Option<&str>, String> {
+    let Some(target) = c.query("target").filter(|t| !t.is_empty()) else { return Ok(None) };
+    let known = target.len() <= 126 && target.as_bytes()[0].is_ascii_alphanumeric() && target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if known { Ok(Some(target)) } else { Err("target: a record or graph node ID".into()) }
+}
+
+fn refused(reason: &str) -> Res<Reply> {
+    Ok(Reply::json(400, &json!({ "error": "invalid-input", "reason": reason })))
+}
+
 fn follow_ups(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
-    let follow_ups = match follow_up_page(c) {
-        Ok(None) => follow_up_items(ctx, None),
-        Ok(Some((offset, limit))) => follow_up_items_page(ctx, offset, limit),
-        Err(reason) => return Ok(Reply::json(400, &json!({ "error": "invalid-input", "reason": reason }))),
+    let follow_ups = match follow_up_page(c).and_then(|page| Ok((page, target_filter(c)?))) {
+        Ok((None, target)) => follow_up_items(ctx, None, target),
+        Ok((Some((offset, limit)), target)) => follow_up_items_page(ctx, offset, limit, target),
+        Err(reason) => return refused(&reason),
     };
     let proposals = all_entries(ctx, EntryFilter::Kind("focus"))?.into_iter().map(|e| {
         let task = e.round_task.clone();
@@ -77,8 +89,9 @@ fn implementer(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
 fn subject(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
     Ok(Reply::json(200, &subject_view(ctx, c.param("id"), None)?))
 }
-fn questions(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
-    Ok(Reply::json(200, &generated(ctx, json!({ "questions": question_views(ctx, None)?, "ask": how_to_ask(ctx)? })).into()))
+fn questions(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {
+    let target = match target_filter(c) { Ok(target) => target, Err(reason) => return refused(&reason) };
+    Ok(Reply::json(200, &generated(ctx, json!({ "questions": question_views(ctx, None, target)?, "ask": how_to_ask(ctx)? })).into()))
 }
 fn focus(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
     Ok(Reply::json(200, &json!({ "proposals": all_entries(ctx, EntryFilter::Kind("focus"))? })))

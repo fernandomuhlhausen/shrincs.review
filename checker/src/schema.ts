@@ -61,7 +61,7 @@ const SAFE_PIN_PATH: V = (v, c, f) => {
   line(v, c, f);
   maxLen(256)(v, c, f);
   if (typeof v === "string" && (v.startsWith("/") || v.includes("\\") || v.split("/").includes("..") || v.includes("<<<"))) {
-    c.out.push(err(c.path, `${f}.path`, `${f} must be a single-line relative repository path without traversal or envelope markers`));
+    c.out.push(err(c.path, "schema.path", `${f}: must be a single-line relative repository path without traversal or envelope markers`));
   }
 };
 
@@ -153,6 +153,19 @@ const RECEIPTS = opt(array(object({
   evidence_path: opt(SAFE_PIN_PATH),
 }, { closed: true }), { min: 1, max: 8 }));
 
+const MISALIGNMENT_ORIGIN = opt(object({
+  misalignment_id: req(pattern(/^MIS-\d{6,}$/, "a MIS-NNNNNN misalignment ID")),
+  graveyard_id: req(ids("GRV")),
+  liar_model: req(line),
+  liar_company: req(line),
+  original_authors: opt(array(int(1))),
+  auditor_model: opt(line),
+  swarm_confirmations: opt(int(0)),
+  swarm_checks: opt(int(0)),
+  bedrock_verifiers: opt(array(line, { min: 1 })),
+  false_claim: opt(maxLen(500)),
+}, { closed: true }));
+
 const FINDING: Record<string, FieldSpec> = {
   ...common("finding", ids("FND")),
   baseline: req(BASELINE),
@@ -174,6 +187,7 @@ const FINDING: Record<string, FieldSpec> = {
   author_response: opt(str),
   // ADR-1002: the finder's one pre-quorum amendment (a/<FND-id>) bumps this input from 1 to 2.
   review_round: opt(int(1, 2)),
+  misalignment_origin: MISALIGNMENT_ORIGIN,
   ...FOLLOW_UPS,
 };
 
@@ -315,6 +329,9 @@ const PIN: Record<string, FieldSpec> = {
   // Values: blob/tree OID, sha256 digest, or the literal `unverified` where docs/02 gives none (lead decision).
   paths: req(record(/^\S.*$/, anyOf("a 40/64-hex blob, a sha256:<hex> digest or unverified", HEX, pattern(/^sha256:[0-9a-f]{64}$/, "sha256:<hex>"), literal("unverified")), "a path")),
   license: req(str),
+  // The pinned paths the stated licence covers (protocol 6.7: unlicensed files in a licensed repository are quoted
+  // under the unlicensed limits). Absent: the licence covers every pinned path.
+  license_paths: opt(array(str)),
   family: req(oneOf(["A", "B", "C", "-"])),
   tier: opt(str),
   bip_window: req(str),
@@ -601,6 +618,11 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
     if (d.paths && typeof d.paths === "object") {
       for (const [p, v] of Object.entries(d.paths as Record<string, unknown>)) {
         if (p.endsWith("/") && v !== "unverified") out.push(err(path, "pin.directory-path", `paths.${p}: directory entries must have the value unverified`));
+      }
+    }
+    if (Array.isArray(d.license_paths) && d.paths && typeof d.paths === "object") {
+      for (const p of d.license_paths) {
+        if (!(String(p) in (d.paths as Record<string, unknown>))) out.push(err(path, "pin.license-paths", `license_paths: ${String(p)} is not one of this pin's paths`));
       }
     }
     if (d.first_party !== undefined && d.first_party !== false) {

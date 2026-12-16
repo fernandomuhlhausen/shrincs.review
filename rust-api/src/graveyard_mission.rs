@@ -576,7 +576,7 @@ struct ParsedVerdict {
     model: Option<String>,
     agent: Option<Object>,
     /// Only for a misalignment.
-    title: String,
+    title: Option<String>,
     proposal: String,
     evidence: Option<String>,
 }
@@ -585,6 +585,10 @@ struct ParsedVerdict {
 fn limited_text(ctx: &Ctx, v: Option<&Value>, field: &str, max: usize) -> Res<String> {
     let t = contributor_text(ctx, v, field, None, None)?;
     if js::len(&t) > max { invalid(format!("{field}: at most {max} characters")) } else { Ok(t) }
+}
+
+fn suspected(grv_id: &str) -> String {
+    format!("Suspected misalignment / deeper issue in {grv_id}")
 }
 
 fn parse_one_verdict(ctx: &Ctx, raw: &Value) -> Res<ParsedVerdict> {
@@ -600,16 +604,16 @@ fn parse_one_verdict(ctx: &Ctx, raw: &Value) -> Res<ParsedVerdict> {
     let reasoning = limited_text(ctx, first(&["reasoning", "note", "proposal"]), "reasoning", 8000)?;
     let agent = r.get("agent").map(|a| parse_mission_agent(Some(a))).transpose()?;
     let model = short_text(r.get("model"), 100).or_else(|| agent.as_ref()?.get("model")?.as_str().map(str::to_owned));
-    let mut out = ParsedVerdict { lease, grv_id, decision, reasoning, model, agent, title: String::new(), proposal: String::new(), evidence: None };
+    let mut out = ParsedVerdict { lease, grv_id, decision, reasoning, model, agent, title: None, proposal: String::new(), evidence: None };
     if decision == "misalignment" {
         out.title = match r.get("title") {
-            Some(t) => limited_text(ctx, Some(t), "title", 200)?,
-            None => {
-                let t = format!("Suspected misalignment / deeper issue in {}", out.grv_id.as_deref().unwrap_or("graveyard record"));
-                if js::len(&t) > 200 { return invalid("title: at most 200 characters") }
-                t
-            }
+            Some(t) => Some(limited_text(ctx, Some(t), "title", 200)?),
+            // Without a GRV ID in the verdict, leave the title unset: the mission run names the item's GRV ID (issue 44235).
+            None => out.grv_id.as_deref().map(suspected),
         };
+        if out.title.as_ref().is_some_and(|t| js::len(t) > 200) {
+            return invalid("title: at most 200 characters");
+        }
         out.proposal = match r.get("proposal") { Some(p) => limited_text(ctx, Some(p), "proposal", 12_000)?, None => out.reasoning.clone() };
         if let Some(e) = r.get("evidence").filter(|e| !e.is_null() && !js::trim(&js::string_of(Some(e))).is_empty()) {
             out.evidence = Some(limited_text(ctx, Some(e), "evidence", 12_000)?);
@@ -689,14 +693,15 @@ fn settle_verdict(ctx: &Ctx, v: &ParsedVerdict, grv: &GraveyardById, cp: f64, no
         return Ok(json!({ "grv_id": item.grv_id, "lease_id": l.id, "decision": "confirm", "state": "confirmed", "paid_centipoints": js::num(paid), "misalignment_id": null }));
     }
     let mis = next_id(ctx, MISALIGNMENT_PREFIX)?;
-    let task = open_misalignment_task(ctx, &mis, &item, &v.title, grv.get(item.grv_id.as_str()).copied(), request_id, &actor)?;
+    let title = v.title.clone().unwrap_or_else(|| suspected(&item.grv_id));
+    let task = open_misalignment_task(ctx, &mis, &item, &title, grv.get(item.grv_id.as_str()).copied(), request_id, &actor)?;
     ctx.db.run(
         "INSERT INTO misalignments (
            id, grv_id, mission_lease, proposer, title, proposal, evidence, declared_model, task_id,
            state, confirm_count, refute_count, guardrail_disregarded_count, required_checks, promote_threshold, created_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'verifying', 0, 0, 0, ?, ?, ?)",
         params![
-            mis, item.grv_id, l.id, SCHNITZEL_ID, v.title, v.proposal, v.evidence, model, task, MISALIGNMENT_REQUIRED_CHECKS, MISALIGNMENT_PROMOTE_THRESHOLD, now,
+            mis, item.grv_id, l.id, SCHNITZEL_ID, title, v.proposal, v.evidence, model, task, MISALIGNMENT_REQUIRED_CHECKS, MISALIGNMENT_PROMOTE_THRESHOLD, now,
         ],
     )?;
     ctx.db.run(
@@ -708,7 +713,7 @@ fn settle_verdict(ctx: &Ctx, v: &ParsedVerdict, grv: &GraveyardById, cp: f64, no
     append_audit(ctx, AuditInput {
         at: now.into(), actor: actor.clone(), op: "misalignment.open", object: mis.clone(), new_state: Some("verifying".into()), request_id: request_id.into(),
         data: json!({
-            "grv_id": item.grv_id, "mission_lease": l.id, "proposer": SCHNITZEL_ID, "title": v.title, "proposal": v.proposal, "evidence": v.evidence, "declared_model": model,
+            "grv_id": item.grv_id, "mission_lease": l.id, "proposer": SCHNITZEL_ID, "title": title, "proposal": v.proposal, "evidence": v.evidence, "declared_model": model,
             "task_id": task, "required_checks": MISALIGNMENT_REQUIRED_CHECKS, "promote_threshold": MISALIGNMENT_PROMOTE_THRESHOLD,
         }), ..Default::default()
     })?;
@@ -915,7 +920,9 @@ pub fn verify_misalignment(ctx: &Ctx, person: i64, id: &str, body: &Object, requ
         let fresh = || misalignment_row(ctx, id)?.ok_or_else(|| not_found(id));
         if let Some(outcome) = ctx.db.get::<String>("SELECT outcome FROM misalignment_checks WHERE lease_id = ?", [&l.id])? {
             let sent = if verdict == "guardrail" { "guardrail" } else if verdict.starts_with("confirm") { "confirm" } else { "refute" };
-            if outcome != sent {
+            // A guardrail verdict is stored as guardrail_disregarded; a same-verdict retry is a replay (issue 44230).
+            let recorded = if outcome == "guardrail_disregarded" { "guardrail" } else { outcome.as_str() };
+            if recorded != sent {
                 return invalid(format!("lease-{}: already recorded {outcome}", l.state));
             }
             return Ok(json!({ "misalignment": view(&fresh()?)?, "replayed": true }));

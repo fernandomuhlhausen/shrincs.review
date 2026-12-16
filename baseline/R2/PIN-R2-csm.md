@@ -13,6 +13,9 @@ paths:
   "leaf-version-0xc2.mediawiki": "701b3eb5335dc2b1be1ab1397e676b8cb4a7bc3aa54e2603c859f1963c4a8ebb"
   "schnorr-bip340.mediawiki": "72bbfa07f77cc2fe78606b89ebe1ceaf16c27c5c51196e39798d5a2c3951350c"
 license: "BSD-3-Clause"
+license_paths:
+  - "leaf-version-0xc2.mediawiki"
+  - "schnorr-bip340.mediawiki"
 family: "-"
 bip_window: "n/a"
 adapter: null

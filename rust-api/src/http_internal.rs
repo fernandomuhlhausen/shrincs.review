@@ -2,7 +2,7 @@
 //! The routes are complete. What they call (`handle_event`, `verify_lease` and so on) belongs to part 8, settling a lease to part 6.
 use crate::{
     app::{Lane, Route, plain}, auth::{SessionOptions, create_session}, autoreview::effective_designations,
-    checker::internal_hmac::{HEADER_DELIVERY, HEADER_SIGNATURE, HEADER_SIGNATURE_V2, HEADER_TIMESTAMP, HmacHeaders, RequestBinding}, context::Ctx,
+    checker::internal_hmac::{HEADER_DELIVERY, HEADER_SIGNATURE, HEADER_SIGNATURE_V2, HEADER_TIMESTAMP, HmacHeaders, RequestBinding, verify_internal}, context::{ApiSecrets, Ctx},
     http_boundary::{INTERNAL_BODY_LIMIT, PUBLIC_BODY_LIMIT, Reply, TaskRequest, attempt, parse_json_object, read_body},
     internal::{approver_involvement, reassignable_leases}, js::Ms, leases::{settle_lease, sweep_if_stale},
     ops::{consume_quota, handle_event, held_ids, record_delivery, verify_hmac, verify_lease}, people::{PersonRow, public_person}, research::read_research_brief,
@@ -34,6 +34,38 @@ pub fn hmac_headers(c: &TaskRequest) -> HmacHeaders {
 /// The delivery ID of a request signed for this method, path and query. Claims nothing.
 pub fn verify_request(ctx: &Ctx, c: &TaskRequest, body: &str) -> Res<String> {
     verify_hmac(ctx, &hmac_headers(c), body, false, Some(RequestBinding { method: &c.raw.method, path_with_query: &c.raw_path_with_query() }))
+}
+
+/// The body limit of the signed commands.
+fn signed_limit(path: &str) -> Option<usize> {
+    match path {
+        "/internal/events" => Some(INTERNAL_BODY_LIMIT),
+        "/internal/quotas/consume" | "/internal/orchestrator/credential" => Some(PUBLIC_BODY_LIMIT),
+        _ => None,
+    }
+}
+pub fn is_signed(path: &str) -> bool {
+    signed_limit(path).is_some()
+}
+
+/// Before the body is read: 401 without signature headers, or with malformed ones. A body above the limit is refused first, as after
+/// reading it, where its length is known.
+pub fn check_headers(secrets: &ApiSecrets, now: Ms, c: &TaskRequest, path: &str) -> Res {
+    let Some(limit) = signed_limit(path) else { return Ok(()) };
+    if read_body(c, limit).is_err() {
+        return Ok(());
+    }
+    let bound = RequestBinding { method: &c.raw.method, path_with_query: &c.raw_path_with_query() };
+    match verify_internal(&secrets.internal_hmac_key, &hmac_headers(c), "", now, Some(bound)) {
+        Err(reason @ ("missing-signature-headers" | "malformed-signature-headers")) => fail(Category::Unauthenticated, reason),
+        _ => Ok(()),
+    }
+}
+
+/// What `signed_body` refuses, before the request waits for the writer.
+pub fn check_signature(ctx: &Ctx, c: &TaskRequest, path: &str) -> Res {
+    let Some(limit) = signed_limit(path) else { return Ok(()) };
+    attempt(verify_request(ctx, c, &read_body(c, limit)?)).map(drop)
 }
 
 /// `signedBody(limit)`: size, then signature, then JSON. Returns the delivery ID and the body.

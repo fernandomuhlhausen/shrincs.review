@@ -111,15 +111,6 @@ pub fn cookie(header: Option<&str>, name: &'static str) -> Option<String> {
     COOKIES.captures_iter(header?).find(|m| &m[1] == name).map(|m| m[2].to_owned())
 }
 
-/// Whether the request carries a non-empty Bearer token or `__Host-shrincs_session` cookie.
-pub fn has_session_credential(authorization: Option<&str>, cookies: Option<&str>) -> bool {
-    let token = match authorization.and_then(|a| a.strip_prefix("Bearer ")) {
-        Some(t) => Some(js::trim(t).to_owned()),
-        None => cookie(cookies, "__Host-shrincs_session"),
-    };
-    token.is_some_and(|t| !t.is_empty())
-}
-
 pub fn authenticate(ctx: &Ctx, authorization: Option<&str>, cookies: Option<&str>) -> Res<Option<Auth>> {
     let (token, via_cookie) = match authorization.and_then(|a| a.strip_prefix("Bearer ")) {
         Some(t) => (Some(js::trim(t).to_owned()), false),

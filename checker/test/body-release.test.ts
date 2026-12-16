@@ -23,7 +23,7 @@ afterEach(() => {
 
 const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(" ");
 const attributed = (n: number) =>
-  `> ${words(n)}\n>\n> Quoted from \`SHRINCS/shrincs-bip\` at commit \`${COMMIT}\`, \`SHRINCS.md\` lines \`1–2\`. Licensed as stated in that document: \`CC0-1.0 OR MIT\`. Not copied into this repository.\n`;
+  `> ${words(n)}\n>\n> Quoted from \`SHRINCS/shrincs-bip\` at commit \`${COMMIT}\`, \`SHRINCS.md\` lines \`1–2\`. Licensed as stated in that document: \`LicenseRef-unlisted\`. Not copied into this repository.\n`;
 
 function checkout(): string {
   const root = mkdtempSync(join(tmpdir(), "stream-check-"));
@@ -39,7 +39,8 @@ function checkout(): string {
   write(pin.path, pin.data, "Pin.\n");
   // Malformed pin must be skipped by loadPinData and reported by loadCheckout.
   writeFileSync(join(root, "baseline", "R0", "PIN-R0-bad.md"), "not front matter\n");
-  // 290 attributed words are within the pin's permissive class only if the quote lint sees the pin; 301 are not.
+  // 290 attributed words are within the pin's permissive class only if the quote lint sees the pin (the stated licence
+  // is in no class, so without the pin the strictest applies); 301 are not.
   write("graph/spec/SPC-root.md", spcRec("root").data, `Intro.\n\n${attributed(290)}\n<!-- hidden -->\n\n${attributed(301)}`);
   const subagents = [{ model: "openai/gpt-6.1-sol", role: "cross-check" }, { model: "deepseek-v4p1-flash-1017" }];
   write("graph/concepts/CON-a.md", conRec("a", { agent: { ...agent("autopilot"), subagents } }).data, "Checked by gpt-6.1-sol.\nbc1q" + "q".repeat(40) + "\n");

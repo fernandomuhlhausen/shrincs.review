@@ -5,9 +5,10 @@
 #   sudo /opt/shrincs/current/host/rust/shrincs-server.sh typescript
 # `rust` also installs this file as /usr/local/sbin/shrincs-server, so that the way back does not depend on a release.
 #
-# The choice is one systemd drop-in for shrincs-api.service, and no drop-in is TypeScript. It names the release it was made for:
-# on any other release, with or without a Rust binary, the same drop-in starts TypeScript. It stays in /run until Rust is healthy,
-# so a reboot in the middle of a switch also ends on TypeScript.
+# The choice is one systemd drop-in for shrincs-api.service, and no drop-in is TypeScript. It holds the
+# release it was made for and the SHA-256 of that release's bin/shrincs-api and host/rust/start.sh. Every start compares them: on
+# any other release, and when one of the two files changed under the same version, the same drop-in starts TypeScript. It stays in
+# /run until Rust is healthy, so a reboot in the middle of a switch also ends on TypeScript.
 # Exit codes: 0 done, 1 refused or went back to TypeScript, 2 wrong usage, 3 TypeScript is not healthy either.
 set -euo pipefail
 
@@ -42,10 +43,33 @@ running() {
   esac
 }
 healthy() { curl -fsS --max-time 2 --noproxy '*' "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; }
-# The release and binary digest in the drop-in, or nothing.
+# The release in the drop-in, or nothing.
 chosen() { cat "$KEPT" "$TRIAL" 2>/dev/null | sed -n 's/^# release: //p' | tail -n 1 || true; }
-chosen_sha() { cat "$KEPT" "$TRIAL" 2>/dev/null | sed -n 's/^# sha256: //p' | tail -n 1 || true; }
-binary_sha() { sha256sum "$1" 2>/dev/null | awk '{print $1}' || true; }
+# pinned binary|start: the digest in the drop-in, or nothing (also for a drop-in from before there were digests).
+pinned() { cat "$KEPT" "$TRIAL" 2>/dev/null | sed -n "s/^# $1: //p" | tail -n 1 || true; }
+digest() { sha256sum < "$1" 2>/dev/null | cut -d ' ' -f 1 || true; }
+# The files on disk are the ones the drop-in was made for: the next start runs Rust.
+files_as_chosen() {
+  local rel=$PREFIX/releases/$(chosen)
+  [ -n "$(pinned binary)" ] && [ "$(digest "$rel/bin/shrincs-api")" = "$(pinned binary)" ] && [ "$(digest "$rel/host/rust/start.sh")" = "$(pinned start)" ]
+}
+# The program in memory is the chosen one. /proc/<pid>/exe is the file that was started, also when its path has other bytes now.
+runs_as_chosen() { [ -n "$(pinned binary)" ] && [ "$(digest "/proc/$(pid)/exe")" = "$(pinned binary)" ]; }
+
+# drop_in VERSION BINARY_SHA256 START_SHA256. The release must be the current one (-ef: the same file), and both files must have
+# the digests. A file that is missing or cannot be read fails the check too. What runs instead is the command of the unit.
+drop_in() {
+  local rel=$PREFIX/releases/$1
+  cat <<EOF
+# Written by shrincs-server. Remove it with: shrincs-server typescript
+# release: $1
+# binary: $2
+# start: $3
+[Service]
+ExecStart=
+ExecStart=/bin/sh -c 'if [ $PREFIX/current/bin/shrincs-api -ef $rel/bin/shrincs-api ] && (echo "$2  $rel/bin/shrincs-api"; echo "$3  $rel/host/rust/start.sh") | sha256sum --status --strict -c; then exec $rel/host/rust/start.sh; fi; echo "shrincs-server: the Rust API of release $1 is not installed as it was chosen: starting TypeScript" >&2; exec $PREFIX/current/bin/bun $PREFIX/current/app/server.js'
+EOF
+}
 
 # wait_for rust|typescript: healthy three times in a row. Rust gets one try: a process that ended is a failed switch.
 wait_for() {
@@ -56,6 +80,7 @@ wait_for() {
     p=$(pid)
     [ "$first" != 0 ] || first=$p
     if [ "$1" = rust ] && { [ "$p" = 0 ] || [ "$p" != "$first" ]; }; then say "the Rust API ended"; return 1; fi
+    if [ "$1" = rust ] && [ "$(running)" = typescript ]; then say "the service started TypeScript: the files changed during the switch"; return 1; fi
     if healthy && [ "$(running)" = "$1" ]; then good=$((good + 1)); else good=0; fi
     [ "$good" -lt 3 ] || return 0
     sleep 1
@@ -72,45 +97,32 @@ to_typescript() {
 }
 
 status() {
-  local p choice choice_sha current cur_sha; p=$(pid); choice=$(chosen); choice_sha=$(chosen_sha)
-  current=$(basename "$(readlink -f "$PREFIX/current")")
-  cur_sha=$(binary_sha "$PREFIX/current/bin/shrincs-api")
+  local p choice current; p=$(pid); choice=$(chosen); current=$(basename "$(readlink -f "$PREFIX/current")")
   echo "running:  $(running) (pid $p, healthz $(healthy && echo ok || echo FAILS))"
   echo "release:  $current ($([ -x "$PREFIX/current/bin/shrincs-api" ] && echo "has the Rust API" || echo "without the Rust API"))"
   if [ -z "$choice" ]; then echo "choice:   typescript (the default)"
   elif [ "$choice" != "$current" ]; then echo "choice:   rust, but only for release $choice: this release runs typescript"
-  elif [ -z "$choice_sha" ] || [ "$choice_sha" != "$cur_sha" ]; then echo "choice:   rust, but for a different binary digest of release $choice: this release runs typescript"
+  elif ! files_as_chosen; then echo "choice:   rust, but the files of release $choice are not the ones it was made for: the next start runs typescript"
   elif [ -f "$KEPT" ]; then echo "choice:   rust"
   else echo "choice:   rust, on trial: a switch is running or was cut short"; fi
-  [ "$p" = 0 ] || journalctl -q -o cat "_PID=$p" -u "$UNIT" 2>/dev/null | grep -E '"msg":"(content\.boot|clients)"|listening on|ALERT' | tail -n 12 | sed 's/^/log:      /' || true
+  [ "$p" = 0 ] || journalctl -q -o cat "_PID=$p" -u "$UNIT" 2>/dev/null | grep -E '"msg":"(content\.boot|clients)"|listening on|ALERT|^shrincs-server:' | tail -n 12 | sed 's/^/log:      /' || true
 }
 
 switch_to_rust() {
-  local rel version sha
+  local rel version binary start
   rel=$(readlink -f "$PREFIX/current"); version=$(basename "$rel")
   [ -x "$rel/bin/shrincs-api" ] || die "release $version has no Rust API (it was packaged without --rust-api)"
-  sha=$(binary_sha "$rel/bin/shrincs-api")
-  [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || die "cannot compute SHA-256 of $rel/bin/shrincs-api"
-  if [ "$(running)" = rust ] && [ -f "$KEPT" ] && [ "$(chosen)" = "$version" ] && [ "$(chosen_sha)" = "$sha" ] && healthy; then say "the Rust API runs already"; return 0; fi
+  if [ "$(running)" = rust ] && [ -f "$KEPT" ] && [ "$(chosen)" = "$version" ] && files_as_chosen && runs_as_chosen && healthy; then say "the Rust API runs already"; return 0; fi
   # Everything that can be checked while TypeScript still serves.
-  grep -qxF "$sha  bin/shrincs-api" "$rel/SHA256SUMS" || die "bin/shrincs-api digest does not match SHA256SUMS"
   (cd "$rel" && grep -E '  (bin/shrincs-api|host/rust/.*)$' SHA256SUMS | sha256sum --quiet --strict -c) || die "the files of the Rust API do not match SHA256SUMS"
+  binary=$(digest "$rel/bin/shrincs-api"); start=$(digest "$rel/host/rust/start.sh")
   systemd-run --quiet --pipe --wait --collect --uid=shrincs --gid=shrincs -p EnvironmentFile="$ENV_FILE" "$rel/host/rust/start.sh" --check \
     || die "nothing changed: the Rust API cannot start here"
   install -o root -g root -m 0755 "$rel/host/rust/shrincs-server.sh" "$CMD.tmp" && mv -f "$CMD.tmp" "$CMD"
 
   rm -f "$KEPT"
   install -d -m 0755 "$(dirname "$TRIAL")" "$(dirname "$KEPT")"
-  # Pin both the release path (-ef) and the trialled binary's SHA-256: a different release or a repackaged binary
-  # under the same version name falls back to TypeScript until explicitly switched and trialled again.
-  cat > "$TRIAL" <<EOF
-# Written by shrincs-server. Remove it with: shrincs-server typescript
-# release: $version
-# sha256: $sha
-[Service]
-ExecStart=
-ExecStart=/bin/sh -c 'if [ $PREFIX/current/bin/shrincs-api -ef $PREFIX/releases/$version/bin/shrincs-api ] && echo "$sha  $PREFIX/current/bin/shrincs-api" | sha256sum --status -c 2>/dev/null; then exec $PREFIX/current/host/rust/start.sh; fi; exec $PREFIX/current/bin/bun $PREFIX/current/app/server.js'
-EOF
+  drop_in "$version" "$binary" "$start" > "$TRIAL"
   say "switching to the Rust API of release $version"
   if systemctl daemon-reload && systemctl restart "$UNIT" && wait_for rust; then
     install -o root -g root -m 0644 "$TRIAL" "$KEPT.tmp" && mv -f "$KEPT.tmp" "$KEPT" && rm -f "$TRIAL" && systemctl daemon-reload \

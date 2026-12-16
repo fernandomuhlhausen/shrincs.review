@@ -826,11 +826,11 @@ pub fn parse_date(s: &str) -> Option<Ms> {
             if at + 5 + colon != b.len() {
                 return None;
             }
-            let (oh, om) = (n(at + 1, at + 3)?, n(at + 3 + colon, at + 5 + colon)?);
-            if oh > 23 || om > 59 {
+            let (hours, minutes) = (n(at + 1, at + 3)?, n(at + 3 + colon, at + 5 + colon)?);
+            if hours > 23 || minutes > 59 {
                 return None;
             }
-            let off = oh * HOUR + om * MIN;
+            let off = hours * HOUR + minutes * MIN;
             if *sign == b'+' { off } else { -off }
         }
         _ => return None,
@@ -988,6 +988,13 @@ mod tests {
         assert_eq!(parse_date("2026-12-15"), Some(1_797_292_800_000));
         assert_eq!(parse_date("2026-12-15T22:00:00+02:00"), parse_date("2026-12-15T20:00Z"));
         assert_eq!(parse_date("2026-02-30"), parse_date("2026-03-02"));
+        // What Date.parse gives under Bun 1.4.5.
+        for (zone, want) in [
+            ("+23:59", Some(1_797_285_660_000)), ("-23:59", Some(1_797_458_340_000)), ("+2359", Some(1_797_285_660_000)), ("+02:59", Some(1_797_361_260_000)), ("+24:00", None), ("-24:00", None),
+            ("+2400", None), ("+02:60", None), ("+0260", None), ("-00:60", None), ("+99:00", None),
+        ] {
+            assert_eq!(parse_date(&format!("2026-12-15T22:00:00{zone}")), want, "{zone}");
+        }
         assert!(["2026-02-32", "2026-13-01", "x", "2026-12-15T25:00Z", ""].iter().all(|s| parse_date(s).is_none()));
         assert_eq!(utc_day(1_797_372_000_000), "2026-12-15");
         assert_eq!(utc_string(1_797_372_000_000), "Tue, 15 Dec 2026 22:00:00 GMT");
@@ -1065,11 +1072,6 @@ mod tests {
         assert_eq!((slice("a😀b", 1, 3), slice("é😀", 0, 1), slice("é", 1, 1), slice("é", 2, 9)), ("😀".into(), "é".into(), "".into(), "".into()));
         assert_eq!(trim("\u{feff} a\u{85}"), "a\u{85}");
         assert_eq!(decode_uri("%41%2F%E0%A4%85").as_deref(), Some("A%2Fअ"));
-        assert!(parse_date("2026-12-16T00:00:00+23:59").is_some());
-        assert!(parse_date("2026-12-16T00:00:00-23:59").is_some());
-        for bad in ["2026-12-16T00:00:00+24:00", "2026-12-16T00:00:00+02:60", "2026-12-16T00:00:00-24:00", "2026-12-16T00:00:00-00:60"] {
-            assert_eq!(parse_date(bad), None, "{bad}");
-        }
         assert!(decode_uri("%E0%A4%A").is_none() && decode_uri("%FF").is_none());
         assert_eq!(search_params("a=1&a=%zz+b&&c"), [("a", "1"), ("a", "%zz b"), ("c", "")].map(|(k, v)| (k.to_owned(), v.to_owned())));
     }

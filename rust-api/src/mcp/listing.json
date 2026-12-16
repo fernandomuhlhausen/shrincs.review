@@ -67,7 +67,7 @@
      },
      "baseline": {
       "type": "string",
-      "description": "Baseline ID, e.g. R1 (current) or R0.",
+      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).",
       "pattern": "^R\\d{1,3}$"
      },
      "severity": {
@@ -235,7 +235,7 @@
      },
      "baseline": {
       "type": "string",
-      "description": "Baseline ID, e.g. R1 (current) or R0.",
+      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).",
       "pattern": "^R\\d{1,3}$"
      },
      "finding_type": {
@@ -292,7 +292,7 @@
      },
      "baseline": {
       "type": "string",
-      "description": "Baseline ID, e.g. R1 (current) or R0.",
+      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).",
       "pattern": "^R\\d{1,3}$"
      },
      "target": {
@@ -408,7 +408,7 @@
      },
      "baseline": {
       "type": "string",
-      "description": "Baseline ID, e.g. R1 (current) or R0.",
+      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).",
       "pattern": "^R\\d{1,3}$"
      },
      "target": {
@@ -701,7 +701,7 @@
     "properties": {
      "baseline": {
       "type": "string",
-      "description": "Baseline ID, e.g. R1 (current) or R0.",
+      "description": "Baseline ID, e.g. R4 or R1 (the active one is in baseline/CURRENT and GET /api/v1/baseline).",
       "pattern": "^R\\d{1,3}$"
      },
      "lane": {

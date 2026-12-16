@@ -86,18 +86,30 @@ function collectBlobs(dir: string, t: CampaignTarget): Map<string, string> {
   return new Map([...out.entries()].sort((a, b) => a[0].localeCompare(b[0])));
 }
 
+/**
+ * The licence of the pinned commit, read from its licence files with git, so it does not depend on the working tree
+ * (the clone this script makes is --no-checkout). Separate MIT and Apache (or CC0) licence files mean a dual licence
+ * (issue 44246). The result is a starting value: check it against the repository before committing the pin.
+ */
 function detectLicense(dir: string, commit: string): string {
+  const texts = new Map<string, string>();
   for (const candidate of ["LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "LICENSE.md"]) {
     try {
-      const txt = git(dir, ["show", `${commit}:${candidate}`]).slice(0, 500);
-      if (/Apache License/i.test(txt) && existsSync(join(dir, "LICENSE-MIT"))) return "MIT OR Apache-2.0";
-      if (/Apache License/i.test(txt)) return "Apache-2.0";
-      if (/MIT License/i.test(txt)) return "MIT";
-      if (/CC0/i.test(txt)) return "CC0-1.0";
+      texts.set(candidate, git(dir, ["show", `${commit}:${candidate}`]).slice(0, 500));
     } catch {
-      // try next candidate
+      // not present at this commit
     }
   }
+  const any = (re: RegExp) => [...texts.values()].some((t) => re.test(t));
+  // Judge each file by its text, not its name: an empty or unrelated LICENSE-APACHE is not an Apache licence.
+  const apache = any(/Apache License/i);
+  const mit = any(/MIT License|Permission is hereby granted, free of charge/i);
+  const cc0 = any(/CC0|Creative Commons Zero/i);
+  if (cc0 && mit) return "CC0-1.0 OR MIT";
+  if (apache && mit) return "MIT OR Apache-2.0";
+  if (apache) return "Apache-2.0";
+  if (mit) return "MIT";
+  if (cc0) return "CC0-1.0";
   return "NOASSERTION";
 }
 

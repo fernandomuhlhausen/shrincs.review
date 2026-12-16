@@ -18,6 +18,12 @@ paths:
   "impl/meta/stateful_params.py": "e068dca0460b7ecc8f4a23d71c2a31e3a3c92747"
   "impl/meta/stateless_params.py": "6e3d4d0cd8d97ebdbac76b4baa942e643c795673"
 license: "CC0-1.0 OR MIT"
+license_paths:
+  - "SHRINCS.md"
+  - "impl/meta/__init__.py"
+  - "impl/meta/common.py"
+  - "impl/meta/stateful_params.py"
+  - "impl/meta/stateless_params.py"
 family: "A"
 bip_window: "5a6878a03bb9e7be713b310f3d7ca31d8a05ec14"
 adapter: null

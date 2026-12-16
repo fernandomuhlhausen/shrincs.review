@@ -245,7 +245,7 @@ export function questionView(ctx: Ctx, r: EntryRow, b = newBoundary()): Snapshot
  * Every question on the formal list, oldest first, one envelope boundary per response (GET /api/v1/questions,
  * snapshot, export). A question waiting in the review queue or rejected there is not on it (ADR 0041).
  */
-export function questionViews(ctx: Ctx, boundary = newBoundary()): SnapshotQuestion[] {
+export function questionViews(ctx: Ctx, boundary = newBoundary(), target?: string): SnapshotQuestion[] {
   const rows = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
@@ -253,7 +253,8 @@ export function questionViews(ctx: Ctx, boundary = newBoundary()): SnapshotQuest
       return yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE kind = 'question' AND id NOT IN (SELECT question FROM question_reviews WHERE decision != 'approved') ORDER BY at, id`;
     }),
   );
-  return rows.map((r) => questionView(ctx, r, boundary));
+  const kept = target ? rows.filter((r) => (r.link ? r.link.split(",") : []).includes(target)) : rows;
+  return kept.map((r) => questionView(ctx, r, boundary));
 }
 
 // ---- the review queue (ADR 0041) -------------------------------------------------------------------------------

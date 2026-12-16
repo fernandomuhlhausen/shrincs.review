@@ -1,8 +1,8 @@
 //! Reads that api/src/app.ts defines itself: live status, the snapshot and the intake page.
 //! Its other routes are in http_issue_map.rs, http_community.rs and http_mcp.rs.
 use crate::{
-    app::{Lane, Route, cached, plain, public_read}, context::Ctx, http_boundary::{Reply, TaskRequest}, live_status::live_status_bytes, snapshot::{INTAKE_CSP, build_snapshot, render_intake}, snapshot_service::writer_ctx,
-    util::Res,
+    app::{Lane, Route, cached, plain, public_read}, context::Ctx, http_boundary::{Reply, TaskRequest, log_failure}, live_status::live_status_bytes, snapshot::{INTAKE_CSP, build_snapshot, render_intake}, snapshot_service::writer_ctx,
+    people::record_throughput_changes, util::{Error, Res},
 };
 
 /// Only the snapshot is behind the 15 s cache. The others call `app::public_read` themselves.
@@ -15,23 +15,18 @@ pub const ROUTES: &[Route] = &[
 ];
 
 fn snapshot(ctx: &Ctx, _: &TaskRequest) -> Res<Reply> {
-    // With the snapshot service, this request holds only a reader: build on the reader, then briefly acquire the writer inside
-    // `released` only if deferred throughput audits need recording so we never hold writer + reader locks simultaneously.
-    if ctx.db.is_reader() && ctx.app.snapshots.get().is_some() {
-        let view = ctx.deferring_throughput_audit(ctx.now());
-        let body = build_snapshot(&view, 500, false)?;
-        let people = view.deferred_throughput();
-        if !people.is_empty() {
-            ctx.db.released(|| {
-                if let Some(writer) = writer_ctx(ctx) {
-                    crate::people::record_throughput_changes(&writer, &people)?;
-                }
-                Ok(())
-            })?;
-        }
-        return Ok(Reply::json(200, &body));
+    let Some(service) = ctx.app.snapshots.get().filter(|_| ctx.db.is_reader()) else { return Ok(Reply::json(200, &build_snapshot(ctx, 500, false)?)) };
+    // As the service itself does: the build holds a reader only, and the writer is asked for what it found missing in the audit log.
+    let view = ctx.deferring_throughput_audit(ctx.now());
+    let body = build_snapshot(&view, 500, false)?;
+    let people = view.deferred_throughput();
+    if !people.is_empty() {
+        ctx.db.released(|| {
+            service.while_open(|| if let Some(writer) = writer_ctx(ctx) && let Err(Error::Internal(text)) = record_throughput_changes(&writer, &people) { log_failure("snapshot", &text) });
+            Ok(())
+        })?;
     }
-    Ok(Reply::json(200, &build_snapshot(ctx, 500, false)?))
+    Ok(Reply::json(200, &body))
 }
 
 fn live_status(ctx: &Ctx, c: &TaskRequest) -> Res<Reply> {

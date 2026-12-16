@@ -6,15 +6,37 @@
 //! for text is handled here: U+0085, U+2028 and U+2029 end no line, and `"\ud83d\ude00"` is one character.
 use crate::{js, util::Object};
 use serde_json::Value;
-use std::{borrow::Cow, collections::HashMap, ffi::CStr, mem::MaybeUninit, sync::LazyLock};
+use std::{borrow::Cow, collections::{HashMap, HashSet}, ffi::CStr, mem::MaybeUninit, sync::LazyLock};
 use unsafe_libyaml as unsafe_yaml;
 
-/// Non-finite YAML 1.2 numeric scalars (`.nan`, `±.inf`, overflowing floats). JSON represents these as `null`,
-/// but schema validation must reject them as non-finite numbers rather than treating optional fields as absent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NonFinite {
-    Nan,
-    Inf,
+/// The numbers that JSON does not have, `.nan` and `.inf`, and where they are: the document holds a null there. The checks of a
+/// record must see them, because a null is a field that was left out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NonFinite(Vec<(Vec<Step>, f64)>);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Key(String),
+    Item(usize),
+}
+
+impl NonFinite {
+    /// Whether the document has none.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    /// The number of a field of the document itself.
+    pub fn field(&self, key: &str) -> Option<f64> {
+        self.0.iter().find(|(path, _)| matches!(&path[..], [Step::Key(k)] if k == key)).map(|(_, n)| *n)
+    }
+    /// The nulls of `document`, by their address.
+    pub fn nulls(&self, document: &Object) -> HashMap<*const Value, f64> {
+        let at = |path: &[Step]| {
+            let (Step::Key(first), rest) = path.split_first()? else { return None };
+            rest.iter().try_fold(document.get(first)?, |v, step| match step { Step::Key(k) => v.get(k), Step::Item(i) => v.get(i) })
+        };
+        self.0.iter().filter_map(|(path, n)| Some((std::ptr::from_ref(at(path)?), *n))).collect()
+    }
 }
 
 /// Deeper documents are refused, to bound the stack.
@@ -63,8 +85,9 @@ struct Parser<'a> {
     lines: Vec<&'a str>,
     /// Replaced characters and what they stand for, see `Disguise`.
     disguise: &'a Disguise,
-    /// Field paths whose YAML scalar resolved to `.nan`, `±.inf`, or an overflowing float.
-    nonfinite: HashMap<String, NonFinite>,
+    /// The place of the value that is read now.
+    path: Vec<Step>,
+    non_finite: NonFinite,
 }
 
 impl Drop for Parser<'_> {
@@ -90,7 +113,7 @@ impl<'a> Parser<'a> {
             unsafe_yaml::yaml_parser_set_encoding(parser.as_mut_ptr(), unsafe_yaml::YAML_UTF8_ENCODING);
             unsafe_yaml::yaml_parser_set_input_string(parser.as_mut_ptr(), text.as_ptr(), text.len() as u64);
         }
-        Ok(Parser { sys: parser, text, lines: text.split('\n').collect(), disguise, nonfinite: HashMap::new() })
+        Ok(Parser { sys: parser, text, lines: text.split('\n').collect(), disguise, path: vec![], non_finite: NonFinite::default() })
     }
 
     fn next(&mut self) -> Result<(Event, Place), String> {
@@ -142,10 +165,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The column of a place in the text as it was before the disguise, from 0.
+    fn column(&self, at: &Place) -> usize {
+        let before: String = self.lines.get(at.line as usize - 1).copied().unwrap_or("").chars().take(at.column as usize).collect();
+        js::len(&self.disguise.remove(before, Style::Plain))
+    }
+
     /// The line of a place and a mark below it, as the `yaml` package shows them (`prettifyError`).
     fn source(&self, at: &Place) -> String {
         let line_at = |n: u64| self.disguise.remove(self.lines.get(n as usize - 1).copied().unwrap_or("").to_owned(), Style::Plain);
-        let (mut line, mut column) = (line_at(at.line), at.column as usize);
+        let (mut line, mut column) = (line_at(at.line), self.column(at));
         // At most 80 characters, the place near the middle.
         if column >= 60 && js::len(&line) > 80 {
             let from = (column - 39).min(js::len(&line) - 79);
@@ -165,7 +194,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `indent`: the column of the block collection that holds the node, which every line of the node must be right of.
-    fn value(&mut self, event: Event, place: &Place, indent: Option<u64>, depth: usize, field: &str) -> Result<Value, String> {
+    fn value(&mut self, event: Event, place: &Place, indent: Option<u64>, depth: usize) -> Result<Value, String> {
         if depth > MAX_DEPTH {
             return Err("nested too deeply".into());
         }
@@ -180,11 +209,11 @@ impl<'a> Parser<'a> {
         let indent = if place.block { Some(place.column) } else { None };
         match event {
             Event::Scalar { text, style, tag } => {
-                let (v, nf) = scalar(text, style == Style::Plain, tag.as_deref());
-                if let Some(nf) = nf {
-                    self.nonfinite.insert(field.to_owned(), nf);
+                let (value, number) = scalar(text, style == Style::Plain, tag.as_deref());
+                if let Some(n) = number {
+                    self.non_finite.0.push((self.path.clone(), n));
                 }
-                Ok(v)
+                Ok(value)
             }
             Event::Alias => Err("Alias resolution is disabled".into()),
             Event::Sequence => {
@@ -193,14 +222,15 @@ impl<'a> Parser<'a> {
                     match self.next()? {
                         (Event::SequenceEnd, _) => return Ok(Value::Array(out)),
                         (e, at) => {
-                            let child = format!("{field}[{}]", out.len());
-                            out.push(self.value(e, &at, indent, depth + 1, &child)?);
+                            self.path.push(Step::Item(out.len()));
+                            out.push(self.value(e, &at, indent, depth + 1)?);
+                            self.path.pop();
                         }
                     }
                 }
             }
             Event::Mapping => {
-                let (mut out, mut keys): (Object, Vec<Value>) = Default::default();
+                let (mut out, mut keys): (Object, Vec<(Value, Option<f64>)>) = Default::default();
                 loop {
                     let (event, at) = self.next()?;
                     if matches!(event, Event::MappingEnd) {
@@ -209,20 +239,28 @@ impl<'a> Parser<'a> {
                     if at.anchor && matches!(&event, Event::Scalar { text, style: Style::Plain, .. } if text.is_empty()) {
                         return Err(format!("Anchor ending in : is ambiguous at line {}", at.line));
                     }
-                    let key = self.value(event, &at, None, depth + 1, "")?;
+                    let before = self.non_finite.0.len();
+                    let key = self.value(event, &at, None, depth + 1)?;
+                    // A list or mapping as a key is refused below, so this can only be the key itself.
+                    let number = self.non_finite.0.drain(before..).next().map(|(_, n)| n);
                     let name = match &key {
-                        Value::Null => String::new(),
+                        Value::Null => number.map_or(String::new(), js::number_text),
                         Value::Array(_) | Value::Object(_) => return Err(format!("a list or mapping is a key at line {}", at.line)),
                         k => js::text_of(Some(k)).into_owned(),
                     };
                     // `1` and `"1"` are two keys of one name: no error, and the later value counts.
-                    if out.contains_key(&name) && keys.contains(&key) {
-                        return Err(format!("Map keys must be unique at line {}, column {}:\n\n{}\n", at.line, at.column + 1, self.source(&at)));
+                    // Two `.nan` are two keys too.
+                    if out.contains_key(&name) && number.is_none_or(|n| !n.is_nan()) && keys.contains(&(key.clone(), number)) {
+                        return Err(format!("Map keys must be unique at line {}, column {}:\n\n{}\n", at.line, self.column(&at) + 1, self.source(&at)));
                     }
-                    keys.push(key);
-                    let child = if field.is_empty() { name.clone() } else { format!("{field}.{name}") };
+                    keys.push((key, number));
                     let (event, at) = self.next()?;
-                    let value = self.value(event, &at, indent, depth + 1, &child)?;
+                    self.path.push(Step::Key(name.clone()));
+                    if out.contains_key(&name) {
+                        self.non_finite.0.retain(|(path, _)| !path.starts_with(&self.path));
+                    }
+                    let value = self.value(event, &at, indent, depth + 1)?;
+                    self.path.pop();
                     out.insert(name, value);
                 }
             }
@@ -236,131 +274,9 @@ impl<'a> Parser<'a> {
 struct Disguise {
     /// A private-use character that the text does not have, for each line end of YAML 1.1 that it does have.
     breaks: Vec<(char, char)>,
-}
-
-/// Rewrites surrogate pairs and lone surrogate escapes only inside double-quoted YAML scalars, leaving single-quoted,
-/// plain, and block scalars untouched so literal `\u...` / `\U...` sequences are never corrupted.
-fn rewrite_double_quoted_escapes(text: &str, pair: &regex::Regex) -> String {
-    let rewrite = |chunk: &str| {
-        pair.replace_all(chunk, |m: &regex::Captures| {
-            let code = |s: &str| u32::from_str_radix(s, 16).unwrap();
-            let whole = match (m.get(1), m.get(3), m.get(4)) {
-                (Some(high), ..) => 0x10000 + ((code(high.as_str()) & 0x3ff) << 10) + (code(&m[2]) & 0x3ff),
-                (_, Some(half), _) => {
-                    let f = if m[0][..m[0].len() - 3].ends_with('d') { 'f' } else { 'F' };
-                    return format!("\\U0010{f}{}", half.as_str());
-                }
-                (.., Some(real)) => code(real.as_str()),
-                _ => return m[0].to_owned(),
-            };
-            let whole = char::from_u32(whole).expect("a character");
-            js::from_utf8(whole.to_string().as_bytes()).chars().map(|c| format!("\\U{:08X}", u32::from(c))).collect()
-        }).into_owned()
-    };
-    let b = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    let mut line_start = true;
-    let mut line_indent = 0usize;
-    let mut block_indent: Option<usize> = None;
-    let is_delim = |idx: usize| idx == 0 || matches!(b[idx - 1], b' ' | b'\t' | b'\n' | b'\r' | b':' | b',' | b'[' | b'{' | b'-' | b'?');
-    while i < b.len() {
-        if line_start {
-            line_start = false;
-            let mut ind = i;
-            while ind < b.len() && b[ind] == b' ' {
-                ind += 1;
-            }
-            line_indent = ind - i;
-            if let Some(bi) = block_indent {
-                let empty = ind == b.len() || b[ind] == b'\n' || b[ind] == b'\r';
-                if empty || line_indent > bi {
-                    let mut end = ind;
-                    while end < b.len() && b[end] != b'\n' {
-                        end += 1;
-                    }
-                    if end < b.len() {
-                        end += 1;
-                    }
-                    out.push_str(&text[i..end]);
-                    i = end;
-                    line_start = true;
-                    continue;
-                }
-                block_indent = None;
-            }
-        }
-        match b[i] {
-            b'\n' => {
-                out.push('\n');
-                i += 1;
-                line_start = true;
-            }
-            b'#' if i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b'\r') => {
-                let start = i;
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-                out.push_str(&text[start..i]);
-            }
-            b'\'' if is_delim(i) => {
-                let start = i;
-                i += 1;
-                while i < b.len() {
-                    if b[i] == b'\'' {
-                        i += 1;
-                        if i < b.len() && b[i] == b'\'' {
-                            i += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push_str(&text[start..i]);
-            }
-            b'"' if is_delim(i) => {
-                let start = i;
-                i += 1;
-                while i < b.len() {
-                    match b[i] {
-                        b'\\' if i + 1 < b.len() => i += 2,
-                        b'"' => {
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-                out.push_str(&rewrite(&text[start..i]));
-            }
-            b'|' | b'>' if is_delim(i) => {
-                let start = i;
-                let mut j = i + 1;
-                while j < b.len() && matches!(b[j], b'+' | b'-' | b'0'..=b'9' | b' ' | b'\t') {
-                    j += 1;
-                }
-                let is_block = j == b.len() || b[j] == b'\n' || b[j] == b'\r' || (b[j] == b'#' && matches!(b[j - 1], b' ' | b'\t'));
-                if is_block {
-                    while j < b.len() && b[j] != b'\n' {
-                        j += 1;
-                    }
-                    out.push_str(&text[start..j]);
-                    i = j;
-                    block_indent = Some(line_indent);
-                } else {
-                    out.push(b[i] as char);
-                    i += 1;
-                }
-            }
-            _ => {
-                let ch = text[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
+    /// A character that the text does not have, for each spelling of an escape that libyaml refuses or misreads: what the escape
+    /// stands for, half of a character in the form of `js`, and the spelling itself, for where a backslash is no escape.
+    escapes: HashMap<char, (String, String)>,
 }
 
 impl Disguise {
@@ -379,68 +295,96 @@ impl Disguise {
                 d.breaks.push((stand_in, c));
             }
         }
-        if (text.contains("\\u") || text.contains("\\U")) && text.contains('"') && PAIR.is_match(&text) {
-            text = Cow::Owned(rewrite_double_quoted_escapes(&text, &PAIR));
+        if (text.contains("\\u") || text.contains("\\U")) && PAIR.is_match(&text) {
+            let used: HashSet<char> = text.chars().filter(|c| *c >= '\u{f0000}').collect();
+            let mut free = ('\u{f0000}'..='\u{ffffd}').filter(|c| !used.contains(c));
+            let mut known: HashMap<String, char> = HashMap::new();
+            text = Cow::Owned(PAIR.replace_all(&text, |m: &regex::Captures| {
+                let code = |s: &str| u32::from_str_radix(s, 16).unwrap();
+                let whole = |n: u32| js::from_utf8(char::from_u32(n).expect("a character").to_string().as_bytes()).into_owned();
+                let means = match (m.get(1), m.get(3), m.get(4)) {
+                    (Some(high), ..) => whole(0x10000 + ((code(high.as_str()) & 0x3ff) << 10) + (code(&m[2]) & 0x3ff)),
+                    (_, Some(half), _) => char::from_u32(0x10f000 + code(half.as_str())).expect("a character").into(),
+                    (.., Some(real)) => whole(code(real.as_str())),
+                    _ => return m[0].to_owned(),
+                };
+                if let Some(stand_in) = known.get(&m[0]) {
+                    return stand_in.to_string();
+                }
+                // A text with more than 65,534 different spellings keeps the rest, and the parser refuses it.
+                let Some(stand_in) = free.next() else { return m[0].to_owned() };
+                known.insert(m[0].to_owned(), stand_in);
+                d.escapes.insert(stand_in, (means, m[0].to_owned()));
+                stand_in.to_string()
+            }).into_owned());
         }
         (text, d)
     }
-    fn remove(&self, mut s: String, _style: Style) -> String {
+    fn remove(&self, mut s: String, style: Style) -> String {
         for (stand_in, c) in self.breaks.iter().filter(|b| s.contains(b.0)).collect::<Vec<_>>() {
             s = s.replace(*stand_in, &c.to_string());
+        }
+        if !self.escapes.is_empty() && s.contains(|c| self.escapes.contains_key(&c)) {
+            s = s.chars().fold(String::with_capacity(s.len()), |mut out, c| {
+                match self.escapes.get(&c) { Some((means, spelling)) => out.push_str(if style == Style::Double { means } else { spelling }), None => out.push(c) }
+                out
+            });
         }
         s
     }
 }
 
-/// The value of a scalar: YAML 1.2 core schema, plus a non-finite tag when `.nan`, `±.inf`, or an overflowing float was parsed.
-fn scalar(text: String, plain: bool, tag: Option<&str>) -> (Value, Option<NonFinite>) {
+/// The value of a scalar: YAML 1.2 core schema. The number too, when JSON has none for it and the value is null.
+fn scalar(text: String, plain: bool, tag: Option<&str>) -> (Value, Option<f64>) {
     if !plain && tag.is_none() {
         return (text.into(), None);
     }
+    let resolved = resolve(&text).map(|r| match r { Core::Number(n) => (js::num(n), Some(n).filter(|n| !n.is_finite())), Core::Other(v) => (v, None) });
     match tag {
-        None => resolve(&text).unwrap_or_else(|| (text.into(), None)),
+        None => resolved.unwrap_or_else(|| (text.into(), None)),
         // `!!int 5` and the like take the value when it has the type that the tag names; anything else stays text.
-        Some(tag) => match (tag.strip_prefix("tag:yaml.org,2002:"), resolve(&text)) {
-            (Some("null"), Some((v @ Value::Null, None))) | (Some("bool"), Some((v @ Value::Bool(_), None))) => (v, None),
-            (Some("int"), Some((v @ Value::Number(_), None))) => (v, None),
-            (Some("float"), Some((v @ Value::Number(_), None))) => (v, None),
-            (Some("float"), Some((Value::Null, Some(nf)))) => (Value::Null, Some(nf)),
+        Some(tag) => match (tag.strip_prefix("tag:yaml.org,2002:"), resolved) {
+            (Some("null"), Some(v @ (Value::Null, None))) | (Some("bool"), Some(v @ (Value::Bool(_), _))) | (Some("int" | "float"), Some(v @ ((Value::Number(_), _) | (_, Some(_))))) => v,
             _ => (text.into(), None),
         },
     }
 }
 
-fn resolve(text: &str) -> Option<(Value, Option<NonFinite>)> {
+enum Core {
+    Number(f64),
+    Other(Value),
+}
+
+fn resolve(text: &str) -> Option<Core> {
     static FLOAT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$").unwrap());
     match text {
-        "" | "~" | "null" | "Null" | "NULL" => return Some((Value::Null, None)),
-        "true" | "True" | "TRUE" => return Some((true.into(), None)),
-        "false" | "False" | "FALSE" => return Some((false.into(), None)),
-        // An infinity or NaN, which JSON writes as null.
-        ".nan" | ".NaN" | ".NAN" => return Some((Value::Null, Some(NonFinite::Nan))),
+        "" | "~" | "null" | "Null" | "NULL" => return Some(Core::Other(Value::Null)),
+        "true" | "True" | "TRUE" => return Some(Core::Other(true.into())),
+        "false" | "False" | "FALSE" => return Some(Core::Other(false.into())),
+        ".nan" | ".NaN" | ".NAN" => return Some(Core::Number(f64::NAN)),
         _ => {}
     }
     if !text.as_bytes()[0].is_ascii_digit() && !matches!(text.as_bytes()[0], b'-' | b'+' | b'.') {
         return None;
     }
     if matches!(text.trim_start_matches(['-', '+']), ".inf" | ".Inf" | ".INF") && text.len() <= 5 {
-        return Some((Value::Null, Some(NonFinite::Inf)));
+        return Some(Core::Number(if text.starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY }));
     }
     let digits = |prefix: &str, radix: u32| {
         let d = text.strip_prefix(prefix).filter(|d| !d.is_empty() && d.chars().all(|c| c.is_digit(radix)))?;
-        let n = d.chars().fold(0.0, |n, c| n * f64::from(radix) + f64::from(c.to_digit(radix).unwrap()));
-        Some(if n.is_finite() { (js::num(n), None) } else { (Value::Null, Some(NonFinite::Inf)) })
+        Some(d.chars().fold(0.0, |n, c| n * f64::from(radix) + f64::from(c.to_digit(radix).unwrap())))
     };
-    digits("0x", 16).or_else(|| digits("0o", 8)).or_else(|| {
-        FLOAT.is_match(text).then(|| {
-            let n = js::to_number(text);
-            if n.is_finite() { (js::num(n), None) } else { (Value::Null, Some(NonFinite::Inf)) }
-        })
-    })
+    digits("0x", 16).or_else(|| digits("0o", 8)).or_else(|| FLOAT.is_match(text).then(|| js::to_number(text))).map(Core::Number)
 }
 
-/// The one document of `text`, with JavaScript's numbers, key order, and a map of non-finite numeric scalar paths.
-pub fn parse_with_nonfinite(text: &str) -> Result<(Value, HashMap<String, NonFinite>), String> {
+/// The one document of `text`, with JavaScript's numbers and key order. The error says what is wrong, and where when it can.
+/// A number that JSON does not have is null.
+pub fn parse(text: &str) -> Result<Value, String> {
+    parse_marked(text).map(|(v, _)| v)
+}
+
+/// `parse`, with the numbers that JSON does not have.
+pub fn parse_marked(text: &str) -> Result<(Value, NonFinite), String> {
     let (text, disguise) = Disguise::new(text);
     let mut p = Parser::new(&text, &disguise)?;
     let mut out = None;
@@ -450,19 +394,14 @@ pub fn parse_with_nonfinite(text: &str) -> Result<(Value, HashMap<String, NonFin
             Event::DocumentStart if out.is_some() => return Err("Source contains multiple documents; please use YAML.parseAllDocuments()".into()),
             Event::DocumentStart => {
                 let (event, at) = p.next()?;
-                out = Some(p.value(event, &at, None, 0, "")?);
+                out = Some(p.value(event, &at, None, 0)?);
             }
             _ => break,
         }
     }
     let mut v = out.unwrap_or(Value::Null);
     js::normalise(&mut v);
-    Ok((v, std::mem::take(&mut p.nonfinite)))
-}
-
-/// The one document of `text`, with JavaScript's numbers and key order. The error says what is wrong, and where when it can.
-pub fn parse(text: &str) -> Result<Value, String> {
-    parse_with_nonfinite(text).map(|(v, _)| v)
+    Ok((v, std::mem::take(&mut p.non_finite)))
 }
 
 #[cfg(test)]
@@ -494,6 +433,38 @@ mod tests {
         }
     }
 
+    /// `bun x --bun` with the `yaml` package and with Bun 1.4.5: numbers, not nulls.
+    #[test]
+    fn non_finite() {
+        let marks = |text: &str| parse_marked(text).map(|(v, n)| (js::stringify(&v), n.nulls(v.as_object().unwrap()).len(), n)).unwrap();
+        for (text, n) in [(".inf", f64::INFINITY), ("+.INF", f64::INFINITY), ("-.Inf", f64::NEG_INFINITY), ("1e999", f64::INFINITY), ("!!float .inf", f64::INFINITY)] {
+            assert_eq!(marks(&format!("k: {text}")), (r#"{"k":null}"#.into(), 1, NonFinite(vec![(vec![Step::Key("k".into())], n)])), "{text}");
+        }
+        assert!(marks("k: .NaN").2.field("k").unwrap().is_nan());
+        for text in ["k: ~", "k:", "k: \".nan\"", "k: 1e300", "k: .infinity", "k: -.nan"] {
+            assert!(marks(text).2.is_empty(), "{text}");
+        }
+        let (json, found, n) = marks("a: {10: [1, .inf, {b.c: -.inf}], 2: ~}\nb: ~");
+        assert_eq!((json.as_str(), found, n.0.len(), n.field("a"), n.field("b")), (r#"{"a":{"2":null,"10":[1,null,{"b.c":null}]},"b":null}"#, 2, 2, None, None));
+        // As keys. The later value of one name counts, with its number.
+        assert_eq!(js::stringify(&parse(".nan: 1\n.NaN: 2\n-.inf: 3\n~: 4").unwrap()), r#"{"NaN":2,"-Infinity":3,"":4}"#);
+        assert!(parse(".inf: 1\n+.inf: 2").is_err());
+        assert!(marks("1: .inf\n\"1\": ~").2.is_empty());
+    }
+
+    /// Two spellings of one character in one document, each put back as it was where it is no escape.
+    #[test]
+    fn spellings() {
+        for (text, json) in [
+            (r#"["\uD83D\uDE00", '\ud83d\ude00', '\U0001F600', \uD83D\ude00]"#, r#"["😀","\\ud83d\\ude00","\\U0001F600","\\uD83D\\ude00"]"#),
+            (r#"['\uD83D', "\ud83d", '\U0000d83d', '\U0010F83D']"#, r#"["\\uD83D","\ud83d","\\U0000d83d","\\U0010F83D"]"#),
+        ] {
+            assert_eq!(js::stringify(&parse(&format!("k: {text}")).unwrap()["k"]), json);
+        }
+        assert_eq!(js::stringify(&parse("a: \"\\uD83D\\uDE00\"\nb: |\n  \\ud83d\\ude00\n").unwrap()), r#"{"a":"😀","b":"\\ud83d\\ude00\n"}"#);
+        assert_eq!(parse(r#"{"\ud83d\ude00": 1, b: 1, b: 2}"#).unwrap_err(), "Map keys must be unique at line 1, column 27:\n\n{\"\\ud83d\\ude00\": 1, b: 1, b: 2}\n                          ^\n");
+    }
+
     #[test]
     fn refusals() {
         for text in ["a: 1\nb: 2\na: 3", "a: &x 1\nb: *x", "a: 1\n---\nb: 2", "a: [1", "a: b: c", "? [a]\n: b", "a: {b: 1, b: 2}", "a: @b", "a: \"b\nc\"", "&a: 1"] {
@@ -503,24 +474,5 @@ mod tests {
         assert_eq!(parse("a:\n  b: 1\n  b: 2").unwrap_err(), "Map keys must be unique at line 3, column 3:\n\n  b: 1\n  b: 2\n  ^\n");
         let long = "x".repeat(90);
         assert_eq!(parse(&format!("{{a: {long}, a: 1}}")).unwrap_err(), format!("Map keys must be unique at line 1, column 97:\n\n…{}, a: 1}}\n{}^\n", "x".repeat(72), " ".repeat(75)));
-    }
-
-    #[test]
-    fn nonfinite_and_single_quoted_surrogates() {
-        let doc = "a: \"\\uD83D\\uDE00\"\nb: '\\ud83d\\ude00'\nc: '\\U0001F600'\n";
-        let v = parse(doc).unwrap();
-        assert_eq!(v["a"], "😀");
-        assert_eq!(v["b"], r"\ud83d\ude00");
-        assert_eq!(v["c"], r"\U0001F600");
-        let (v, nf) = parse_with_nonfinite("review_round: .inf\nnarrower_claim: .nan\nfinder_confidence: -.inf\n").unwrap();
-        assert_eq!(v["review_round"], Value::Null);
-        assert_eq!(nf.get("review_round"), Some(&NonFinite::Inf));
-        assert_eq!(nf.get("narrower_claim"), Some(&NonFinite::Nan));
-        assert_eq!(nf.get("finder_confidence"), Some(&NonFinite::Inf));
-        let issues = crate::checker::schema::validate_record_with_nonfinite("review", "reviews/REV-000001.md", v.as_object().unwrap(), &nf);
-        assert!(issues.iter().any(|i| i.rule == "schema.type" && i.message.contains("review_round")), "{issues:?}");
-        assert!(issues.iter().any(|i| i.rule == "schema.type" && i.message.contains("narrower_claim")), "{issues:?}");
-        let f_issues = crate::checker::schema::validate_record_with_nonfinite("finding", "findings/FND-000001/FND-000001.md", v.as_object().unwrap(), &nf);
-        assert!(f_issues.iter().any(|i| i.rule == "schema.range" && i.message.contains("finder_confidence")), "{f_issues:?}");
     }
 }

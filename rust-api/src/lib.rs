@@ -45,6 +45,7 @@ pub mod internal;
 pub mod issue_map;
 pub mod issuefiler;
 pub mod js;
+pub mod latch;
 pub mod leases;
 pub mod ledger_reads;
 pub mod linked_accounts;

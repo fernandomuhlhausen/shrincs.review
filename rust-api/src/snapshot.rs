@@ -181,17 +181,21 @@ fn follow_ups(repo: &RepoContent) -> Arc<FollowUps> {
     repo.memo.get(|| FollowUps(derive_follow_ups(repo)))
 }
 
-/// Every follow-up, enveloped. `boundary`: None draws one, when there is content.
-pub fn follow_up_items(ctx: &Ctx, boundary: Option<&str>) -> Vec<Value> {
-    ctx.repo.as_ref().map(|repo| follow_up_views(ctx, &follow_ups(repo).0, boundary)).unwrap_or_default()
+/// The follow-ups enveloped, or only those that `target` carries or that aim at it. `boundary`: None draws one, when there is content.
+pub fn follow_up_items(ctx: &Ctx, boundary: Option<&str>, target: Option<&str>) -> Vec<Value> {
+    project_follow_ups(ctx, boundary, 0, usize::MAX, target)
 }
 
 /// One opt-in page of derived follow-ups: envelopes are built for its rows only.
-pub fn follow_up_items_page(ctx: &Ctx, offset: usize, limit: usize) -> Vec<Value> {
+pub fn follow_up_items_page(ctx: &Ctx, offset: usize, limit: usize, target: Option<&str>) -> Vec<Value> {
+    project_follow_ups(ctx, None, offset, limit, target)
+}
+
+fn project_follow_ups(ctx: &Ctx, boundary: Option<&str>, offset: usize, limit: usize, target: Option<&str>) -> Vec<Value> {
     let Some(repo) = &ctx.repo else { return vec![] };
-    let leads = &follow_ups(repo).0;
-    let page = &leads[offset.min(leads.len())..];
-    follow_up_views(ctx, &page[..limit.min(page.len())], None)
+    let all = follow_ups(repo);
+    let leads = all.0.iter().filter(|l| target.is_none_or(|t| l.source == t || l.targets.iter().any(|x| x == t)));
+    follow_up_views(ctx, leads.skip(offset).take(limit), boundary)
 }
 
 // ---- leases ----------------------------------------------------------------------------------------------------------------
@@ -327,12 +331,12 @@ pub fn build_snapshot(source: &Ctx, audit_tail_size: i64, all_tasks: bool) -> Re
     let runs = runs.iter().map(|r| js::parse(r).ok_or_else(|| Error::Internal("orchestrator_runs: data is not JSON".into()))).collect::<Res<Vec<_>>>()?;
     let mut put = |k: &str, v: Value| drop(out.insert(k.to_owned(), v));
     put("orchestrator_runs", runs.into());
-    put("follow_ups", follow_up_items(ctx, None).into());
+    put("follow_ups", follow_up_items(ctx, None, None).into());
     put("escalations_closed", closed_escalations(ctx)?.into_iter().map(|(finding, round)| json!({ "finding": finding, "round": round })).collect());
     put("require_final_auto_review", require_final_auto_review(ctx).into());
     put("implementer", snapshot_section(ctx)?);
     put("designations", all_designations(ctx)?.into());
-    put("questions", question_views(ctx, None)?.into());
+    put("questions", question_views(ctx, None, None)?.into());
     put("research", read_research_board(ctx, None)?);
     put("guardrails", guardrail_stats(ctx)?);
     Ok(out.into())
@@ -349,8 +353,9 @@ pub fn export_data(ctx: &Ctx, dir: &Path, segment_size: usize) -> Res<Value> {
     let (mut snap, audit, follow_ups, questions) = ctx.db.tx(|| {
         let view = &ctx.at_one_instant();
         let snap = segments(view, None, true)?;
-        Ok((snap, all_audit(&ctx.db)?, follow_up_items(view, None), question_views(view, None)?))
+        Ok((snap, all_audit(&ctx.db)?, follow_up_items(view, None, None), question_views(view, None, None)?))
     })?;
+    // On a reader, `tx` is no transaction of its own: the request is one. Open during the files, it would keep the log from being emptied.
     ctx.db.end_snapshot();
     let (ledger_count, ledger_max_seq) = ledger_watermark(&snap);
     let mut files: Vec<Value> = vec![];
