@@ -1,12 +1,12 @@
 // `bun run package` host half: pin verification, tar format, and a full host build (with stand-in binaries) whose
 // bundled API serves /healthz from the extracted release.
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { HEX64, bunFromNpmTarball, litestreamFrom, loadPins, packageHost, type HostPins } from "../package/host.ts";
+import { HEX64, bunFromNpmTarball, litestreamFrom, loadPins, migrationSql, packageHost, rustApiFrom, type HostPins } from "../package/host.ts";
 import { createTarGz, readTar } from "../package/tar.ts";
 import { sha256Hex, sha512B64 } from "../package/util.ts";
 
@@ -77,6 +77,151 @@ describe("pins", () => {
     expect(() => litestreamFrom(fakeLsTgz, pins({ litestream: { sha256: "a".repeat(64) } }).litestream)).toThrow(/REFUSING.*mismatch/);
     expect(litestreamFrom(fakeLsTgz, pins().litestream).equals(fakeLs)).toBe(true);
     expect(litestreamFrom(fakeLs, pins({ litestream: { sha256: sha256Hex(fakeLs) } }).litestream).equals(fakeLs)).toBe(true);
+  });
+});
+
+/** The first bytes of an ELF file for a machine (183 = aarch64, 62 = x86-64). */
+const elf = (machine: number, rest = "", { bits = 2, order = 1, type = 3 } = {}) => {
+  const b = Buffer.alloc(20);
+  b.write("\x7fELF", "latin1");
+  b[4] = bits;
+  b[5] = order;
+  b.writeUInt16LE(type, 16);
+  b.writeUInt16LE(machine, 18);
+  return Buffer.concat([b, Buffer.from(rest)]);
+};
+
+describe("the Rust API (ADR 5099)", () => {
+  const src = (...p: string[]) => readFileSync(join(repoRoot, ...p), "utf8");
+
+  it("takes only an ELF binary for the machine of bin/bun", () => {
+    expect(rustApiFrom(elf(183, "rust"), elf(183)).equals(elf(183, "rust"))).toBe(true);
+    expect(() => rustApiFrom(elf(62), elf(183))).toThrow(/REFUSING.*another machine/);
+    expect(() => rustApiFrom(Buffer.from("#!/bin/sh\n"), elf(183))).toThrow(/REFUSING.*not an ELF/);
+    expect(rustApiFrom(elf(183, "", { type: 2 }), elf(183)).length).toBe(20);
+    for (const type of [0, 1, 4]) expect(() => rustApiFrom(elf(183, "", { type }), elf(183)), `type ${type}`).toThrow(/REFUSING.*not an ELF program/);
+    expect(() => rustApiFrom(elf(183, "", { bits: 1 }), elf(183))).toThrow(/REFUSING.*another machine/);
+    expect(() => rustApiFrom(elf(183, "", { order: 2 }), elf(183))).toThrow(/REFUSING/);
+  });
+
+  it("reads every migration of both servers, and they are the same", () => {
+    const ts = migrationSql(src("api", "src", "db.ts"), "ts");
+    // Each migration but the first begins with a comment `// vN`.
+    expect(ts.length).toBe(Math.max(...[...src("api", "src", "db.ts").matchAll(/^ {2}\/\/ v(\d+):/gm)].map((m) => Number(m[1]))));
+    expect(migrationSql(src("rust-api", "src", "migrations.rs"), "rust")).toEqual(ts);
+  });
+
+  it("is in the release only when asked for", async () => {
+    const repo = join(tmp, "rust-repo");
+    for (const rel of ["api", "checker", "infra/host", "rust-api/src/migrations.rs", "package.json", "tsconfig.base.json", "config"]) cpSync(join(repoRoot, rel), join(repo, rel), { recursive: true });
+    const env = { PATH: process.env.PATH ?? "", HOME: tmp, GIT_CONFIG_GLOBAL: "/dev/null" };
+    for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "fixture"]]) expect(spawnSync("git", args, { cwd: repo, env }).status).toBe(0);
+    symlinkSync(join(repoRoot, "node_modules"), join(repo, "node_modules"));
+    const bunTgz = join(tmp, "elf-bun.tgz"), litestream = join(tmp, "rust-ls.tgz"), rustApi = join(tmp, "shrincs-api"), tgz = createTarGz([{ name: "package/bin/bun", data: elf(183, "bun") }]);
+    writeFileSync(bunTgz, tgz);
+    writeFileSync(litestream, fakeLsTgz);
+    const sql = migrationSql(src("rust-api", "src", "migrations.rs"), "rust");
+    const built = (mark: string) => elf(183, `${mark}${sql.join("\n")}`);
+    const mark = (n: number) => `shrincs-api:migrations=${String(n).padStart(3, "0")};`;
+    const rust = built(mark(sql.length));
+    writeFileSync(rustApi, rust);
+    const o = { repoRoot: repo, version: "t1", pins: pins({ bun: { integrity: `sha512-${sha512B64(tgz)}`, binary_sha256: sha256Hex(elf(183, "bun")) } }), bunTgz, litestream, log: () => {} };
+    const files = (dir: string) => new Map(readTar(readFileSync(join(dir, "api-host-t1.tar.gz"))).map((f) => [f.name.replace("api-host-t1/", ""), f]));
+
+    const without = await packageHost({ ...o, outDir: join(tmp, "no-rust") }), plain = files(join(tmp, "no-rust"));
+    expect([...plain.keys()].filter((n) => /rust|shrincs-api$/.test(n))).toEqual([]);
+    expect(JSON.stringify(without) + plain.get("release.json")!.data.toString()).not.toContain("rust");
+
+    const m = await packageHost({ ...o, outDir: join(tmp, "rust"), rustApi }), both = files(join(tmp, "rust"));
+    const sha = sha256Hex(rust);
+    expect(m.rust_api_sha256).toBe(sha);
+    expect(JSON.parse(both.get("release.json")!.data.toString())).toMatchObject({ rust_api_sha256: sha });
+    expect(both.get("SHA256SUMS")!.data.toString()).toContain(`${sha}  bin/shrincs-api\n`);
+    for (const f of ["bin/shrincs-api", "host/rust/start.sh", "host/rust/shrincs-server.sh"]) expect(both.get(f)?.mode, f).toBe(0o755);
+    // Nothing else differs.
+    const changed = [...both.keys()].filter((n) => !plain.get(n)?.data.equals(both.get(n)!.data));
+    expect(changed.sort()).toEqual(["SHA256SUMS", "bin/shrincs-api", "host/rust/", "host/rust/shrincs-server.sh", "host/rust/start.sh", "release.json"]);
+
+    // Built from a newer checkout: it has every migration of this one, and one more. Or from one without the mark.
+    for (const other of [mark(sql.length + 1), ""]) {
+      writeFileSync(rustApi, built(other));
+      await expect(packageHost({ ...o, outDir: join(tmp, "refused"), rustApi })).rejects.toThrow(/REFUSING.*database migrations, this checkout has/);
+    }
+    // A binary built before the last migration.
+    writeFileSync(rustApi, rust.subarray(0, -10));
+    await expect(packageHost({ ...o, outDir: join(tmp, "refused"), rustApi })).rejects.toThrow(/REFUSING.*lacks database migration/);
+    const migrations = join(repo, "rust-api/src/migrations.rs");
+    writeFileSync(migrations, readFileSync(migrations, "utf8").replace("CREATE TABLE meta", "CREATE TABLE meta2"));
+    await expect(packageHost({ ...o, outDir: join(tmp, "refused"), rustApi })).rejects.toThrow(/REFUSING.*migrations/);
+  });
+
+  it("start.sh names the real services, and --check tells a server that starts from one that does not", () => {
+    const dir = join(tmp, "start"), start = join(dir, "host/rust/start.sh"), bin = join(dir, "bin/shrincs-api");
+    mkdirSync(join(dir, "bin"), { recursive: true });
+    cpSync(join(repoRoot, "infra/host/rust"), join(dir, "host/rust"), { recursive: true });
+    const run = (script: string, args: string[], env: Record<string, string>) => {
+      writeFileSync(bin, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      return spawnSync(start, args, { encoding: "utf8", env: { PATH: process.env.PATH ?? "", ...env } });
+    };
+    const region = { AWS_REGION: "us-east-1", CONTENT_ROOT: "/c", FIXED_NOW: "x" };
+    expect(Object.fromEntries(run("env", [], region).stdout.trim().split("\n").map((l) => l.split(/=(.*)/s).slice(0, 2)))).toMatchObject({
+      ALLOW_REAL_CLIENTS: "1", GITHUB_WEB_BASE: "https://github.com", GITHUB_API_BASE: "https://api.github.com", GITHUB_DOWNLOAD_BASE: "https://codeload.github.com",
+      LAMBDA_BASE: "https://lambda.us-east-1.amazonaws.com", AWS_METADATA_BASE: "http://169.254.169.254", CONTENT_ROOT: "/c",
+    });
+    expect(run("env", [], region).stdout).not.toContain("FIXED_NOW");
+    expect(run("env", [], {}).status).not.toBe(0);
+    // The same words as rust-api/src/api_config.rs and main.rs.
+    expect(src("rust-api", "src", "main.rs")).toContain('"task api failed to start: {e}"');
+    expect(src("rust-api", "src", "api_config.rs")).toContain('format!("missing required environment variable {name}")');
+    expect(run('echo "task api failed to start: missing required environment variable ${CONTENT_ROOT-CONTENT_ROOT}" >&2; exit 1', ["--check"], region).status).toBe(0);
+    expect(run("echo no such library; exit 127", ["--check"], region).status).toBe(1);
+  });
+
+  it("the switch never touches what install.sh and the units do", () => {
+    expect(spawnSync("bash", ["-n", join(repoRoot, "infra/host/rust/shrincs-server.sh")]).status).toBe(0);
+    expect(src("infra", "host", "install.sh")).not.toContain("rust");
+    expect(src("infra", "host", "systemd", "shrincs-api.service")).not.toMatch(/rust/i);
+  });
+
+  it("the drop-in starts Rust only with the files that were on trial, and else the command of the unit", () => {
+    const prefix = join(tmp, "opt"), rel = join(prefix, "releases/A"), bin = join(rel, "bin/shrincs-api"), start = join(rel, "host/rust/start.sh");
+    const put = (dir: string) => {
+      for (const [f, text] of [["bin/shrincs-api", "binary 1"], ["host/rust/start.sh", "#!/bin/sh\necho rust\n"], ["bin/bun", '#!/bin/sh\necho typescript "$@"\n']] as const) {
+        mkdirSync(join(dir, f, ".."), { recursive: true });
+        writeFileSync(join(dir, f), text, { mode: 0o755 });
+      }
+    };
+    const use = (version: string) => { rmSync(join(prefix, "current"), { force: true }); symlinkSync(`releases/${version}`, join(prefix, "current")); };
+    put(rel);
+    use("A");
+    const sha = (f: string) => sha256Hex(readFileSync(f));
+    const body = /^drop_in\(\) \{\n[\s\S]*?^\}$/m.exec(src("infra", "host", "rust", "shrincs-server.sh"))![0];
+    const unit = spawnSync("bash", ["-c", `set -euo pipefail\nPREFIX=$1\n${body}\ndrop_in A "$2" "$3"`, "_", prefix, sha(bin), sha(start)], { encoding: "utf8" });
+    expect(unit.status, unit.stderr).toBe(0);
+    const command = /^ExecStart=\/bin\/sh -c '([^']+)'$/m.exec(unit.stdout)![1]!;
+    expect(command).not.toMatch(/[%$\\]/); // systemd would expand these
+    const stock = /^ExecStart=(.*)$/m.exec(src("infra", "host", "systemd", "shrincs-api.service"))![1]!;
+    expect(command.replaceAll(prefix, "/opt/shrincs").endsWith(`; exec ${stock}`)).toBe(true);
+
+    const run = () => { const r = spawnSync("/bin/sh", ["-c", command], { encoding: "utf8" }); return [r.stdout.trim().split("\n").at(-1)!.split(" ")[0], /starting TypeScript/.test(r.stderr)]; };
+    const rust = ["rust", false], typescript = ["typescript", true];
+    expect(run()).toEqual(rust);
+    for (const f of [bin, start]) {
+      const good = readFileSync(f);
+      // install.sh put other bytes under the same version.
+      writeFileSync(f, Buffer.concat([good, Buffer.from("\n")]));
+      expect(run(), `${f} changed`).toEqual(typescript);
+      rmSync(f);
+      expect(run(), `${f} missing`).toEqual(typescript);
+      mkdirSync(f); // Cannot be read, also not by root.
+      expect(run(), `${f} unreadable`).toEqual(typescript);
+      rmSync(f, { recursive: true });
+      writeFileSync(f, good, { mode: 0o755 });
+      expect(run(), `${f} as before`).toEqual(rust);
+    }
+    put(join(prefix, "releases/B"));
+    use("B");
+    expect(run(), "another release, also with the same files").toEqual(typescript);
   });
 });
 

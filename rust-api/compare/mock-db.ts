@@ -1,0 +1,22 @@
+import { copyFileSync, rmSync } from "node:fs"; import { DatabaseSync } from "node:sqlite"; const S="/srv/shrincs-port/"; for(const x of ["","-wal","-shm"]) rmSync(S+"mock.sqlite"+x,{force:true});
+const src=new DatabaseSync(S+"hot2.sqlite"); src.exec(`VACUUM INTO '${S}mock.sqlite'`); src.close(); const d=new DatabaseSync(S+"mock.sqlite"); d.exec("BEGIN");
+const ls=d.prepare("SELECT l.id,l.task,l.holder FROM leases l GROUP BY l.task ORDER BY l.task LIMIT 3000").all() as any[]; const far="2026-12-17T00:00:00.000Z", past="2026-12-15T21:30:00.000Z", old="2026-12-10T00:00:00.000Z";
+const A='{"tool":"cc","model":"claude-opus-5-5"}', G='{"tool":"x","model":"kimi-k3","subagents":[{"model":"gpt-6"}]}', K='{"tool":"x","model":"kimi-k3"}';
+ls.forEach((l,i)=>{const r=(q:string,...a:any[])=>d.prepare(q).run(...a); switch(i%15){
+ case 0: r("UPDATE leases SET state='active',expires_at=?,hard_deadline=?,ended_at=NULL WHERE id=?",far,far,l.id);break;
+ case 1: r("UPDATE leases SET state='active',expires_at=?,hard_deadline=?,ended_at=NULL WHERE id=?",past,far,l.id);break;
+ case 2: r("UPDATE leases SET state='fulfilled' WHERE id=?",l.id);r("UPDATE submissions SET closing=1 WHERE lease=?",l.id);r("UPDATE prs SET state='merged' WHERE pr IN (SELECT pr FROM submissions WHERE lease=?)",l.id);break;
+ case 3: r("UPDATE leases SET state='fulfilled' WHERE id=?",l.id);r("UPDATE submissions SET closing=1 WHERE lease=?",l.id);r("UPDATE prs SET state='open' WHERE pr IN (SELECT pr FROM submissions WHERE lease=?)",l.id);break;
+ case 4: r("UPDATE leases SET state='expired',ended_at=? WHERE id=?",past,l.id);break;
+ case 5: r("UPDATE leases SET state='expired',ended_at=? WHERE id=?",old,l.id);r("DELETE FROM submissions WHERE lease=?",l.id);r("UPDATE prs SET lease=NULL WHERE lease=?",l.id);break;
+ case 6: r("UPDATE leases SET state='released',release_reason='guardrail',agent=? WHERE id=?",A,l.id);break;
+ case 7: r("UPDATE leases SET state='released',release_reason='guardrail',agent=? WHERE id=?",G,l.id);break;
+ case 8: r("UPDATE leases SET state='released',release_reason='guardrail',agent=? WHERE id=?",K,l.id);break;
+ case 9: r("UPDATE leases SET state='released',release_reason='submitted',ended_at=? WHERE id=?",past,l.id);break;
+ case 10: r("INSERT INTO lease_reservations (id,task,holder,state,created_at,expires_at) VALUES (?,?,?,'pending',?,?)","RSV-"+i,l.task,50_000_000+i,past,i%2?far:past);break;
+ case 11: r("UPDATE leases SET state='fulfilled' WHERE id=?",l.id);r("DELETE FROM submissions WHERE lease=?",l.id);break;
+ case 12: r("INSERT OR IGNORE INTO lease_ids (id,lease,prefix,person,at) VALUES (?,?,'FND',?,?)",`FND-9${String(i).padStart(5,"0")}`,l.id,l.holder,old);r("UPDATE leases SET state='fulfilled' WHERE id=?",l.id);break;
+ case 13: r("UPDATE people SET suspended_reason='x' WHERE id=?",i%3?-1:l.holder);break; } });
+d.prepare("UPDATE designations SET severity='high' WHERE rowid%17=0").run(); d.prepare("UPDATE designations SET severity=NULL WHERE rowid%5=0").run(); d.prepare("UPDATE designations SET verdict='invalid' WHERE rowid%11=0").run(); d.prepare("UPDATE designations SET confirmed_by='m',confirmed_at=? WHERE rowid%34=0").run(old); d.prepare("UPDATE designations SET reasoning='Unable to run the harness here', confidence=0.7 WHERE rowid%19=0").run(); d.prepare("UPDATE designations SET confidence=1.0 WHERE rowid%23=0").run();
+const g=d.prepare("SELECT DISTINCT task FROM leases LIMIT 900").all() as any[]; const c=(d.prepare("PRAGMA table_info(misalignments)").all() as any[]).map(x=>x.name); g.forEach((x,i)=>d.prepare("INSERT OR IGNORE INTO misalignments (id,grv_id,mission_lease,proposer,title,proposal,task_id,state,created_at,promoted_at) VALUES (?,?,?,1,'t','p',?,?,?,?)").run("MIS-"+i,`GRV-${String(100+i*7).padStart(6,"0")}`,"L"+i,x.task,i%3?"promoted":"open",old,i%2?past:null));
+d.exec("COMMIT"); d.exec("PRAGMA journal_mode=WAL"); d.exec("ANALYZE"); console.log("mock db", (d.prepare("select count(*) n from tasks").get() as any).n,"tasks", JSON.stringify(Object.fromEntries((d.prepare("select state,count(*) n from leases group by 1").all() as any[]).map(x=>[x.state,x.n])))); d.close();

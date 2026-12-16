@@ -8,6 +8,8 @@
 //   --bun-tgz <path>       local copy of the pinned @oven/bun-linux-aarch64 npm tarball (default: download)
 //   --litestream <path>    local Litestream release asset (.tar.gz or bare binary), checked against pins.json
 //   --download-litestream  download the pinned Litestream asset from its official release URL
+//   --rust-api <path>      also pack the Rust Task API (arm64 binary built from this checkout) as bin/shrincs-api.
+//                          The host still runs the TypeScript API: infra/docs/runbooks/rust-api-switch.md
 import { join, resolve } from "node:path";
 import { packageHost, loadPins } from "./host.ts";
 import { packageLambdas } from "./lambdas.ts";
@@ -26,6 +28,7 @@ export interface PackageArgs {
   bunTgz?: string;
   litestream?: string;
   downloadLitestream: boolean;
+  rustApi?: string;
 }
 
 export function parseArgs(argv: string[]): PackageArgs {
@@ -48,11 +51,13 @@ export function parseArgs(argv: string[]): PackageArgs {
       case "--bun-tgz": a.bunTgz = val(); break;
       case "--litestream": a.litestream = val(); break;
       case "--download-litestream": a.downloadLitestream = true; break;
+      case "--rust-api": a.rustApi = val(); break;
       case "--": break;
       default: throw new Error(`unknown option ${k}`);
     }
   }
   if ([a.lambdasOnly, a.hostOnly, a.trainOnly].filter(Boolean).length > 1) throw new Error("--lambdas-only, --host-only and --train-only are exclusive");
+  if (a.rustApi && (a.lambdasOnly || a.trainOnly)) throw new Error("--rust-api belongs to the API host release");
   if (a.version !== undefined && !VERSION_RE.test(a.version)) throw new Error(`bad --version ${a.version}`);
   return a;
 }
@@ -75,7 +80,7 @@ export async function main(argv: string[]): Promise<void> {
   if (!a.lambdasOnly) {
     await packageHost({
       repoRoot, outDir: join(out, "api-host"), version, pins: loadPins(join(repoRoot, "infra", "host", "pins.json")),
-      bunTgz: a.bunTgz, litestream: a.litestream, downloadLitestream: a.downloadLitestream, cacheDir: join(out, "cache"),
+      bunTgz: a.bunTgz, litestream: a.litestream, downloadLitestream: a.downloadLitestream, rustApi: a.rustApi, cacheDir: join(out, "cache"),
     });
   }
 }

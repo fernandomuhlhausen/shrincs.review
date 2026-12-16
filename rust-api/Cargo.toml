@@ -1,0 +1,94 @@
+[package]
+name = "shrincs-api"
+version = "0.0.0"
+edition = "2024"
+publish = false
+default-run = "shrincs-api"
+
+[lib]
+name = "shrincs_api"
+path = "src/lib.rs"
+
+# The API server.
+[[bin]]
+name = "shrincs-api"
+path = "src/main.rs"
+
+# Runs the recorded traces against the handlers. See PORTING.md.
+[[bin]]
+name = "replay"
+path = "src/bin/replay/main.rs"
+
+# The first experiment: six read routes and MCP search, kept until parts 9 and 10 replace it.
+[[bin]]
+name = "first-slice"
+path = "src/bin/first_slice/main.rs"
+
+[[bin]]
+name = "load"
+path = "src/bin/load.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "io-util", "sync", "time", "process"] }
+# The accept loop of the server: header, idle and connection limits that `axum::serve` does not have.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server-graceful", "service"] }
+http-body-util = "0.1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# The clients of GitHub and AWS. No HTTP/2, no cookies, no decompression; the proxy is always set by hand.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+# 0.43 bundles SQLite 3.54.1, the same build as Bun 1.4.5. 0.44 moves to 3.55.
+rusqlite = { version = "=0.43.0", features = ["bundled", "backup", "hooks", "serialize"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip", "unbounded_depth"] }
+serde_yaml = "0.9"
+# The events that serde_yaml hides: repeated keys, aliases, the text of a number. The same version it uses.
+unsafe-libyaml = "0.2"
+# JavaScript `Map` and `Set`: iteration in insertion order.
+indexmap = { version = "2", features = ["serde"] }
+rayon = "1"
+regex = "1"
+# JavaScript regular expressions: policy patterns and literals with lookaround.
+regress = "0.11"
+# JavaScript number formatting.
+ryu-js = "1"
+parking_lot = { version = "0.12", features = ["arc_lock"] }
+flate2 = "1"
+base64 = "0.22"
+getrandom = "0.3"
+hmac = "0.12"
+sha2 = "0.10"
+# Comparison of secrets in constant time.
+subtle = "2"
+# Git blob IDs in work packets.
+sha1 = "0.10"
+# minisign signatures of protocol releases.
+blake2 = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+rustc-hash = "2"
+unicode-normalization = "0.1"
+# `new URL(s)`: the same standard (WHATWG).
+url = "2"
+mimalloc = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+# Paused time, for the tests of timers.
+tokio = { version = "1", features = ["test-util"] }
+# A slow SQL function, for an import that takes long.
+rusqlite = { version = "=0.43.0", features = ["functions"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+debug = 1
+
+# What agents use in the edit loop: fast to build, fast enough to replay.
+[profile.dev]
+opt-level = 1
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
